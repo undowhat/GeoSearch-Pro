@@ -5,18 +5,20 @@
 
 namespace gsnative {
 
-// Fluent 2 Design System Tokens (100% aligned with Geo Search Desktop design language)
+// Refined Fluent 2 Design System Tokens (clean, layered, crisp hierarchy in both Light & Dark)
 struct ThemeTokens {
     bool is_dark{false};
 
-    D2D1_COLOR_F surface{};        // Main window base fallback
-    D2D1_COLOR_F surface_subtle{}; // Subtle chrome / toolbar tint
+    D2D1_COLOR_F surface{};        // Main window canvas
+    D2D1_COLOR_F surface_subtle{}; // Subtle chrome / drawer / status bar
     D2D1_COLOR_F card{};           // Elevated card / search box fill
-    D2D1_COLOR_F card_border{};    // Card stroke / hairline
+    D2D1_COLOR_F card_border{};    // Delicate hairline border
     D2D1_COLOR_F text{};           // Primary text
     D2D1_COLOR_F muted{};          // Secondary / metadata text
+    D2D1_COLOR_F placeholder{};    // Search box cue text
     D2D1_COLOR_F line{};           // Divider line
     D2D1_COLOR_F accent{};         // Primary Fluent accent
+    D2D1_COLOR_F accent_hover{};   // Accent button hover
     D2D1_COLOR_F accent_soft{};    // Highlight / chip selected background
     D2D1_COLOR_F hover{};          // Row / button hover fill
     D2D1_COLOR_F selection{};      // Row selected fill
@@ -44,21 +46,23 @@ struct ThemeTokens {
     static ThemeTokens light() noexcept {
         ThemeTokens t{};
         t.is_dark        = false;
-        t.surface        = rgba(0xF5F6F8, 0.90f);
-        t.surface_subtle = rgba(0xEEF0F4, 0.72f);
-        t.card           = rgba(0xFFFFFF, 0.92f);
-        t.card_border    = rgba(0x000000, 0.08f);
-        t.text           = rgba(0x181A1F, 1.00f);
-        t.muted          = rgba(0x5E6572, 1.00f);
-        t.line           = rgba(0x000000, 0.07f);
+        t.surface        = rgba(0xF6F7F9, 1.00f);
+        t.surface_subtle = rgba(0xEFF1F5, 1.00f);
+        t.card           = rgba(0xFFFFFF, 1.00f);
+        t.card_border    = rgba(0x0F172A, 0.08f);
+        t.text           = rgba(0x16181D, 1.00f);
+        t.muted          = rgba(0x5E6673, 1.00f);
+        t.placeholder    = rgba(0x8A92A0, 1.00f);
+        t.line           = rgba(0x0F172A, 0.065f);
         t.accent         = rgba(0x0067C0, 1.00f);
-        t.accent_soft    = rgba(0x0067C0, 0.12f);
-        t.hover          = rgba(0x000000, 0.045f);
-        t.selection      = rgba(0x0067C0, 0.15f);
+        t.accent_hover   = rgba(0x005BA9, 1.00f);
+        t.accent_soft    = rgba(0x0067C0, 0.11f);
+        t.hover          = rgba(0x0F172A, 0.04f);
+        t.selection      = rgba(0x0067C0, 0.13f);
         t.icon_shp       = rgba(0x0F7B6C, 1.00f);
         t.icon_gdb       = rgba(0x0067C0, 1.00f);
-        t.icon_mdb       = rgba(0x9A5B13, 1.00f);
-        t.icon_file      = rgba(0x5C6773, 1.00f);
+        t.icon_mdb       = rgba(0xB4620A, 1.00f);
+        t.icon_file      = rgba(0x5A6473, 1.00f);
         t.icon_dir       = rgba(0xD49A2A, 1.00f);
         return t;
     }
@@ -66,17 +70,19 @@ struct ThemeTokens {
     static ThemeTokens dark() noexcept {
         ThemeTokens t{};
         t.is_dark        = true;
-        t.surface        = rgba(0x1C1E22, 0.92f);
-        t.surface_subtle = rgba(0x23262B, 0.78f);
-        t.card           = rgba(0x2A2D34, 0.90f);
-        t.card_border    = rgba(0xFFFFFF, 0.09f);
-        t.text           = rgba(0xF3F4F6, 1.00f);
-        t.muted          = rgba(0x9BA3B0, 1.00f);
-        t.line           = rgba(0xFFFFFF, 0.07f);
+        t.surface        = rgba(0x191B1F, 1.00f);
+        t.surface_subtle = rgba(0x202328, 1.00f);
+        t.card           = rgba(0x252830, 1.00f);
+        t.card_border    = rgba(0xFFFFFF, 0.08f);
+        t.text           = rgba(0xF1F3F6, 1.00f);
+        t.muted          = rgba(0x98A1AE, 1.00f);
+        t.placeholder    = rgba(0x6E7785, 1.00f);
+        t.line           = rgba(0xFFFFFF, 0.065f);
         t.accent         = rgba(0x4CC2FF, 1.00f);
-        t.accent_soft    = rgba(0x4CC2FF, 0.18f);
-        t.hover          = rgba(0xFFFFFF, 0.06f);
-        t.selection      = rgba(0x4CC2FF, 0.22f);
+        t.accent_hover   = rgba(0x66CBFF, 1.00f);
+        t.accent_soft    = rgba(0x4CC2FF, 0.16f);
+        t.hover          = rgba(0xFFFFFF, 0.055f);
+        t.selection      = rgba(0x4CC2FF, 0.20f);
         t.icon_shp       = rgba(0x3DD6B8, 1.00f);
         t.icon_gdb       = rgba(0x60B5FF, 1.00f);
         t.icon_mdb       = rgba(0xF0A854, 1.00f);

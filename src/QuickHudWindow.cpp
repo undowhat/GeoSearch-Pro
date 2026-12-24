@@ -67,7 +67,15 @@ bool QuickHudWindow::create(
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
-    dpi_ = GetDpiForWindow(GetDesktopWindow());
+    UINT dpi = GetDpiForSystem();
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static auto fn = reinterpret_cast<GetDpiForMonitorFn>(
+        GetProcAddress(GetModuleHandleW(L"shcore.dll"), "GetDpiForMonitor"));
+    if (fn) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx > 0) dpi = dx;
+    }
+    dpi_ = dpi;
     dpi_scale_ = static_cast<float>(dpi_) / 96.0f;
 
     int pw = static_cast<int>(kHudWidth * dpi_scale_);

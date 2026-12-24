@@ -23,6 +23,8 @@ add_executable(GeoSearchNative WIN32
     src/QuickHudWindow.cpp
     src/MainWindow.h
     src/MainWindow.cpp
+    src/resource.h
+    src/app.rc
     src/app.manifest
 )
 

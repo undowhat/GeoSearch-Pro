@@ -1,10 +1,12 @@
 #include "MainWindow.h"
+#include "resource.h"
 
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shellscalingapi.h>
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
@@ -16,6 +18,9 @@
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
 #endif
@@ -25,13 +30,37 @@ namespace gsnative {
 namespace {
 
 constexpr wchar_t kWndClass[] = L"GeoSearchNativeMainWindow";
-constexpr float kRowHeight = 42.0f;
-constexpr float kTableHeaderHeight = 30.0f;
-constexpr float kStatusBarHeight = 26.0f;
-constexpr float kDrawerWidth = 300.0f;
-constexpr float kPadX = 20.0f;
+constexpr float kHeaderH = 66.0f;
+constexpr float kChipBarH = 44.0f;
+constexpr float kContentTop = kHeaderH + kChipBarH; // 110 DIP
+constexpr float kRowHeight = 46.0f;
+constexpr float kTableHeaderHeight = 32.0f;
+constexpr float kStatusBarHeight = 28.0f;
+constexpr float kDrawerWidth = 304.0f;
+constexpr float kPadX = 24.0f;
 constexpr int kHotkeyQuickHud = 9001;
 constexpr UINT kTrayUid = 1;
+
+constexpr float kDefaultWidthDip  = 1120.0f;
+constexpr float kDefaultHeightDip = 720.0f;
+constexpr float kMinWidthDip      = 780.0f;
+constexpr float kMinHeightDip     = 520.0f;
+
+UINT query_monitor_dpi_at_cursor() {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static auto fn = reinterpret_cast<GetDpiForMonitorFn>(
+        GetProcAddress(GetModuleHandleW(L"shcore.dll"), "GetDpiForMonitor"));
+    if (fn) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(fn(mon, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx > 0) {
+            return dx;
+        }
+    }
+    return GetDpiForSystem();
+}
 
 std::wstring format_bytes(uint64_t bytes) {
     if (bytes == 0) return L"-";
@@ -144,30 +173,54 @@ bool MainWindow::create(HINSTANCE hinstance, int ncmdshow, const std::wstring& i
     hinstance_ = hinstance;
     theme_ = ThemeTokens::from_system();
 
+    HICON big_icon = static_cast<HICON>(LoadImageW(hinstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+    HICON sm_icon  = static_cast<HICON>(LoadImageW(hinstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &MainWindow::wnd_proc;
     wc.hInstance = hinstance;
+    wc.hIcon = big_icon ? big_icon : LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = sm_icon ? sm_icon : wc.hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
     create_device_independent();
 
+    // Compute DPI-aware logical initial window size & center on active monitor!
+    UINT init_dpi = query_monitor_dpi_at_cursor();
+    float init_scale = static_cast<float>(init_dpi) / 96.0f;
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    int work_w = mi.rcWork.right - mi.rcWork.left;
+    int work_h = mi.rcWork.bottom - mi.rcWork.top;
+
+    int win_w = std::min(static_cast<int>(kDefaultWidthDip * init_scale), static_cast<int>(work_w * 0.90f));
+    int win_h = std::min(static_cast<int>(kDefaultHeightDip * init_scale), static_cast<int>(work_h * 0.88f));
+    int win_x = mi.rcWork.left + (work_w - win_w) / 2;
+    int win_y = mi.rcWork.top + (work_h - win_h) / 2;
+
     hwnd_ = CreateWindowExW(
         0,
         kWndClass,
         L"Geo Search",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        1180, 760,
+        win_x, win_y, win_w, win_h,
         nullptr,
         nullptr,
         hinstance,
         this);
 
     if (!hwnd_) return false;
+
+    if (big_icon) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_icon));
+    if (sm_icon)  SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(sm_icon));
 
     dpi_ = GetDpiForWindow(hwnd_);
     dpi_scale_ = static_cast<float>(dpi_) / 96.0f;
@@ -181,7 +234,8 @@ bool MainWindow::create(HINSTANCE hinstance, int ncmdshow, const std::wstring& i
         hinstance,
         nullptr);
 
-    SendMessageW(search_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索图层、要素、拼音或文件（Ctrl+Shift+F 全局唤起）..."));
+    SendMessageW(search_edit_, EM_SETCUEBANNER, TRUE,
+        reinterpret_cast<LPARAM>(L"搜索图层、要素、拼音或文件（Ctrl+Shift+F 全局唤起）"));
     SetWindowSubclass(search_edit_, &MainWindow::search_edit_proc, 1, reinterpret_cast<DWORD_PTR>(this));
 
     apply_dwm_theme();
@@ -202,13 +256,14 @@ bool MainWindow::create(HINSTANCE hinstance, int ncmdshow, const std::wstring& i
 
 void MainWindow::setup_tray_icon() {
     if (tray_added_ || !hwnd_) return;
+    HICON tray_icon = static_cast<HICON>(LoadImageW(hinstance_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
     nid.uID = kTrayUid;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY_ICON;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    nid.hIcon = tray_icon ? tray_icon : LoadIconW(nullptr, IDI_APPLICATION);
     std::wcsncpy(nid.szTip, L"Geo Search (Ctrl+Shift+F 快速搜索)", ARRAYSIZE(nid.szTip) - 1);
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         tray_added_ = true;
@@ -319,11 +374,11 @@ void MainWindow::create_device_independent() {
     };
 
     const wchar_t* font = L"Segoe UI Variable Text";
-    make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, fmt_title_.GetAddressOf());
+    make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0f, fmt_title_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_REGULAR,   13.0f, fmt_body_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, fmt_body_bold_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_REGULAR,   11.5f, fmt_small_.GetAddressOf());
-    make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0f, fmt_metric_.GetAddressOf());
+    make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0f, fmt_metric_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_MEDIUM,    12.5f, fmt_center_.GetAddressOf());
     if (fmt_center_) { fmt_center_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); fmt_center_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     if (fmt_body_) fmt_body_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -344,6 +399,7 @@ void MainWindow::create_device_resources() {
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     if (SUCCEEDED(d2d_factory_->CreateHwndRenderTarget(rtp, D2D1::HwndRenderTargetProperties(hwnd_, sz), rt_.GetAddressOf()))) {
         rt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+        rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         rt_->CreateSolidColorBrush(theme_.text, brush_.GetAddressOf());
     }
 }
@@ -358,13 +414,13 @@ void MainWindow::apply_dwm_theme() {
     DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     int corner = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-    int backdrop = 2; // DWMSBT_MAINWINDOW (Mica)
-    DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-    MARGINS margins{-1, -1, -1, -1};
-    DwmExtendFrameIntoClientArea(hwnd_, &margins);
+
+    // Match Windows 11 titlebar color seamlessly to our surface color!
+    COLORREF caption_rgb = theme_.is_dark ? RGB(0x19, 0x1B, 0x1F) : RGB(0xF6, 0xF7, 0xF9);
+    DwmSetWindowAttribute(hwnd_, DWMWA_CAPTION_COLOR, &caption_rgb, sizeof(caption_rgb));
 
     if (edit_bg_brush_) DeleteObject(edit_bg_brush_);
-    edit_bg_brush_ = CreateSolidBrush(theme_.is_dark ? RGB(0x2A, 0x2D, 0x34) : RGB(0xFF, 0xFF, 0xFF));
+    edit_bg_brush_ = CreateSolidBrush(theme_.is_dark ? RGB(0x25, 0x28, 0x30) : RGB(0xFF, 0xFF, 0xFF));
 
     if (search_edit_) InvalidateRect(search_edit_, nullptr, TRUE);
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
@@ -383,28 +439,52 @@ void MainWindow::layout_child_controls() {
     GetClientRect(hwnd_, &rc);
     float w_dip = static_cast<float>(rc.right - rc.left) / dpi_scale_;
 
-    float pill_w = std::clamp(w_dip - 360.0f, 260.0f, 640.0f);
-    float pill_x = (w_dip - pill_w) * 0.5f;
-    float pill_y = 14.0f;
-    float pill_h = 38.0f;
+    // Strict non-overlapping responsive 3-zone header layout:
+    // Left brand zone:   [24 .. 160]
+    // Right action zone: [w - 208 .. w - 24]
+    // Search pill:       centered inside [176 .. w - 224], clamped to max 580 DIP
+    const float left_limit  = 172.0f;
+    const float right_limit = std::max(left_limit + 120.0f, w_dip - 216.0f);
+    const float avail_w     = right_limit - left_limit;
+    const float pill_w      = std::min(avail_w, 580.0f);
+    const float pill_x      = left_limit + (avail_w - pill_w) * 0.5f;
+    const float pill_y      = 13.0f;
+    const float pill_h      = 40.0f;
     search_pill_rect_ = D2D1::RectF(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h);
 
-    MoveWindow(search_edit_,
-        static_cast<int>((pill_x + 38.0f) * dpi_scale_),
-        static_cast<int>((pill_y + 9.0f) * dpi_scale_),
-        static_cast<int>(std::max(40.0f, pill_w - 72.0f) * dpi_scale_),
-        static_cast<int>(21.0f * dpi_scale_),
-        TRUE);
-
     if (edit_font_) DeleteObject(edit_font_);
-    edit_font_ = CreateFontW(-static_cast<int>(14.0f * dpi_scale_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    int font_px = -static_cast<int>(14.0f * dpi_scale_);
+    edit_font_ = CreateFontW(font_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
     SendMessageW(search_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+
+    // Vertically center native EDIT precisely inside the pill using actual font metrics
+    int edit_h = static_cast<int>(20.0f * dpi_scale_);
+    HDC hdc = GetDC(search_edit_);
+    if (hdc) {
+        HGDIOBJ old = SelectObject(hdc, edit_font_);
+        TEXTMETRICW tm{};
+        if (GetTextMetricsW(hdc, &tm)) {
+            edit_h = tm.tmHeight + 2;
+        }
+        SelectObject(hdc, old);
+        ReleaseDC(search_edit_, hdc);
+    }
+
+    int ex = static_cast<int>((pill_x + 40.0f) * dpi_scale_);
+    int ew = static_cast<int>(std::max(40.0f, pill_w - 76.0f) * dpi_scale_);
+    int pill_top_px = static_cast<int>(pill_y * dpi_scale_);
+    int pill_h_px = static_cast<int>(pill_h * dpi_scale_);
+    int ey = pill_top_px + (pill_h_px - edit_h) / 2;
+    MoveWindow(search_edit_, ex, ey, ew, edit_h, TRUE);
 }
 
 LRESULT CALLBACK MainWindow::search_edit_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR ref) {
     auto* self = reinterpret_cast<MainWindow*>(ref);
+    if (self && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)) {
+        InvalidateRect(self->hwnd_, nullptr, FALSE);
+    }
     if (msg == WM_KEYDOWN && self) {
         if (wparam == VK_DOWN) {
             auto snap = self->core_ ? self->core_->get_results() : nullptr;
@@ -448,6 +528,13 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
 LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+            float scale = (dpi_ > 0) ? (static_cast<float>(dpi_) / 96.0f) : 1.0f;
+            mmi->ptMinTrackSize.x = static_cast<LONG>(kMinWidthDip * scale);
+            mmi->ptMinTrackSize.y = static_cast<LONG>(kMinHeightDip * scale);
+            return 0;
+        }
         case WM_HOTKEY: {
             if (wparam == kHotkeyQuickHud) {
                 quick_hud_.toggle();
@@ -466,7 +553,6 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_CLOSE: {
             if (!exiting_ && tray_added_) {
                 ShowWindow(hwnd_, SW_HIDE);
-                // Reclaim GPU render target memory while minimized to tray!
                 discard_device_resources();
                 return 0;
             }
@@ -499,8 +585,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(hdc, theme_.is_dark ? RGB(0xF3, 0xF4, 0xF6) : RGB(0x18, 0x1A, 0x1F));
-            SetBkColor(hdc, theme_.is_dark ? RGB(0x2A, 0x2D, 0x34) : RGB(0xFF, 0xFF, 0xFF));
+            SetTextColor(hdc, theme_.is_dark ? RGB(0xF1, 0xF3, 0xF6) : RGB(0x16, 0x18, 0x1D));
+            SetBkColor(hdc, theme_.is_dark ? RGB(0x25, 0x28, 0x30) : RGB(0xFF, 0xFF, 0xFF));
             return reinterpret_cast<LRESULT>(edit_bg_brush_);
         }
         case WM_COMMAND: {
@@ -602,7 +688,6 @@ void MainWindow::select_row(int idx) {
         if (snap && idx < static_cast<int>(snap->rows.size())) {
             const auto& row = snap->rows[static_cast<size_t>(idx)];
             if (row.kind == GS_ASSET_GIS_DATASET && row.dataset_id != UINT32_MAX) {
-                // On-demand single metadata lookup ONLY when user selects a dataset row!
                 core_->request_dataset_metadata(row.dataset_id);
             }
         }
@@ -639,7 +724,7 @@ void MainWindow::on_mouse_down(float x, float y, bool is_double_click) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
             }
-            if (hr.id == kBtnAddSource) { prompt_add_source_folder(); return; }
+            if (hr.id == kBtnAddSource || hr.id == kBtnHeroAddSource) { prompt_add_source_folder(); return; }
             if (hr.id == kBtnThemeToggle) {
                 follow_system_theme_ = false;
                 theme_ = theme_.is_dark ? ThemeTokens::light() : ThemeTokens::dark();
@@ -739,7 +824,6 @@ void MainWindow::draw_highlighted_text(
         return;
     }
 
-    // Draw subtle rounded pill behind matched query tokens
     auto tokens = split_tokens(query);
     if (!tokens.empty()) {
         std::wstring lower_text = to_lower_copy(text);
@@ -774,10 +858,8 @@ void MainWindow::draw_rounded_button(
         rt_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
         brush_->SetColor(theme_.accent);
     } else {
-        if (hovered) {
-            brush_->SetColor(theme_.hover);
-            rt_->FillRoundedRectangle(rr, brush_.Get());
-        }
+        brush_->SetColor(hovered ? theme_.hover : theme_.card);
+        rt_->FillRoundedRectangle(rr, brush_.Get());
         brush_->SetColor(theme_.card_border);
         rt_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
         brush_->SetColor(theme_.text);
@@ -785,33 +867,49 @@ void MainWindow::draw_rounded_button(
     rt_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), fmt, r, brush_.Get());
 }
 
+void MainWindow::draw_accent_button(
+    const D2D1_RECT_F& r, const wchar_t* label, bool hovered, IDWriteTextFormat* fmt)
+{
+    D2D1_ROUNDED_RECT rr{r, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall};
+    brush_->SetColor(hovered ? theme_.accent_hover : theme_.accent);
+    rt_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    rt_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), fmt, r, brush_.Get());
+}
+
 void MainWindow::draw_header(float w) {
-    D2D1_ROUNDED_RECT logo_rr{D2D1::RectF(kPadX, 20.0f, kPadX + 26.0f, 46.0f), 7.0f, 7.0f};
+    // Left brand zone (never overlaps search pill)
+    D2D1_ROUNDED_RECT logo_rr{D2D1::RectF(kPadX, 19.0f, kPadX + 28.0f, 47.0f), 8.0f, 8.0f};
     brush_->SetColor(theme_.accent);
     rt_->FillRoundedRectangle(logo_rr, brush_.Get());
     brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kPadX + 12.0f, 32.0f), 5.0f, 5.0f), brush_.Get(), 1.8f);
-    rt_->DrawLine(D2D1::Point2F(kPadX + 15.8f, 35.8f), D2D1::Point2F(kPadX + 19.5f, 39.5f), brush_.Get(), 1.8f);
+    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kPadX + 12.6f, 31.6f), 5.0f, 5.0f), brush_.Get(), 1.8f);
+    rt_->DrawLine(D2D1::Point2F(kPadX + 16.4f, 35.4f), D2D1::Point2F(kPadX + 20.4f, 39.4f), brush_.Get(), 1.8f);
 
     brush_->SetColor(theme_.text);
     const wchar_t* title = L"Geo Search";
     rt_->DrawTextW(title, static_cast<UINT32>(std::wcslen(title)), fmt_title_.Get(),
-        D2D1::RectF(kPadX + 36.0f, 16.0f, 180.0f, 50.0f), brush_.Get());
+        D2D1::RectF(kPadX + 38.0f, 13.0f, 168.0f, 53.0f), brush_.Get());
 
+    // Elevated search pill (delicate Fluent 2 border + crisp accent focus line)
     D2D1_ROUNDED_RECT pill_rr{search_pill_rect_, ThemeTokens::kRadiusMedium, ThemeTokens::kRadiusMedium};
     brush_->SetColor(theme_.card);
     rt_->FillRoundedRectangle(pill_rr, brush_.Get());
-    brush_->SetColor(GetFocus() == search_edit_ ? theme_.accent : theme_.card_border);
-    rt_->DrawRoundedRectangle(pill_rr, brush_.Get(), GetFocus() == search_edit_ ? 1.5f : 1.0f);
+    // Draw subtle focus ring (1px delicate stroke, no harsh double border)
+    const bool focused = (GetFocus() == search_edit_);
+    brush_->SetColor(focused ? theme_.accent : theme_.card_border);
+    rt_->DrawRoundedRectangle(pill_rr, brush_.Get(), 1.0f);
 
-    float gx = search_pill_rect_.left + 17.0f;
+    // Search glyph inside pill
+    float gx = search_pill_rect_.left + 19.0f;
     float gy = (search_pill_rect_.top + search_pill_rect_.bottom) * 0.5f - 1.0f;
-    brush_->SetColor(theme_.muted);
+    brush_->SetColor(focused ? theme_.accent : theme_.muted);
     rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), 5.2f, 5.2f), brush_.Get(), 1.5f);
-    rt_->DrawLine(D2D1::Point2F(gx + 3.8f, gy + 3.8f), D2D1::Point2F(gx + 7.5f, gy + 7.5f), brush_.Get(), 1.5f);
+    rt_->DrawLine(D2D1::Point2F(gx + 3.8f, gy + 3.8f), D2D1::Point2F(gx + 7.4f, gy + 7.4f), brush_.Get(), 1.5f);
 
+    // Clear button when query non-empty
     if (!current_query_.empty()) {
-        D2D1_RECT_F clear_r = D2D1::RectF(search_pill_rect_.right - 30.0f, search_pill_rect_.top + 6.0f, search_pill_rect_.right - 6.0f, search_pill_rect_.bottom - 6.0f);
+        D2D1_RECT_F clear_r = D2D1::RectF(search_pill_rect_.right - 32.0f, search_pill_rect_.top + 7.0f, search_pill_rect_.right - 8.0f, search_pill_rect_.bottom - 7.0f);
         hit_rects_.push_back({clear_r, kBtnClearSearch});
         if (hovered_btn_ == kBtnClearSearch) {
             brush_->SetColor(theme_.hover);
@@ -824,8 +922,9 @@ void MainWindow::draw_header(float w) {
         rt_->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), brush_.Get(), 1.3f);
     }
 
-    D2D1_RECT_F theme_r = D2D1::RectF(w - kPadX - 66.0f, 18.0f, w - kPadX, 48.0f);
-    D2D1_RECT_F add_r = D2D1::RectF(theme_r.left - 86.0f, 18.0f, theme_r.left - 8.0f, 48.0f);
+    // Right action zone (strictly >= right_limit)
+    D2D1_RECT_F theme_r = D2D1::RectF(w - kPadX - 66.0f, 17.0f, w - kPadX, 49.0f);
+    D2D1_RECT_F add_r   = D2D1::RectF(theme_r.left - 102.0f, 17.0f, theme_r.left - 10.0f, 49.0f);
     hit_rects_.push_back({add_r, kBtnAddSource});
     hit_rects_.push_back({theme_r, kBtnThemeToggle});
     draw_rounded_button(add_r, L"+ 添加源", false, hovered_btn_ == kBtnAddSource, fmt_center_.Get());
@@ -835,20 +934,31 @@ void MainWindow::draw_header(float w) {
 void MainWindow::draw_chips(float w) {
     struct ChipDef { int id; const wchar_t* text; float width; };
     const ChipDef chips[] = {
-        {kChipAll,        L"全部资产", 76.0f},
-        {kChipDatasets,   L"矢量图层", 76.0f},
-        {kChipContainers, L"GIS 容器", 76.0f},
-        {kChipFiles,      L"文件/目录", 82.0f}
+        {kChipAll,        L"全部资产", 80.0f},
+        {kChipDatasets,   L"矢量图层", 80.0f},
+        {kChipContainers, L"GIS 容器", 80.0f},
+        {kChipFiles,      L"文件/目录", 86.0f}
     };
     float x = kPadX;
     for (const auto& c : chips) {
-        D2D1_RECT_F r = D2D1::RectF(x, 62.0f, x + c.width, 88.0f);
+        D2D1_RECT_F r = D2D1::RectF(x, kHeaderH + 4.0f, x + c.width, kHeaderH + 32.0f);
         hit_rects_.push_back({r, c.id});
         draw_rounded_button(r, c.text, active_chip_ == c.id, hovered_btn_ == c.id, fmt_center_.Get());
         x += c.width + 8.0f;
     }
+
+    // Subtle right-side shortcut hint when wide enough
+    if (w >= 760.0f) {
+        brush_->SetColor(theme_.placeholder);
+        const wchar_t* hint = L"快捷键：Ctrl+Shift+F 快速唤起  ·  Ctrl+F 聚焦搜索";
+        fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        rt_->DrawTextW(hint, static_cast<UINT32>(std::wcslen(hint)), fmt_small_.Get(),
+            D2D1::RectF(x + 20.0f, kHeaderH + 4.0f, w - kPadX, kHeaderH + 32.0f), brush_.Get());
+        fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
     brush_->SetColor(theme_.line);
-    rt_->DrawLine(D2D1::Point2F(0.0f, 96.0f), D2D1::Point2F(w, 96.0f), brush_.Get(), 1.0f);
+    rt_->DrawLine(D2D1::Point2F(0.0f, kContentTop - 1.0f), D2D1::Point2F(w, kContentTop - 1.0f), brush_.Get(), 1.0f);
 }
 
 void MainWindow::draw_asset_icon(const UiAssetRow& row, float cx, float cy, float size) {
@@ -864,7 +974,7 @@ void MainWindow::draw_asset_icon(const UiAssetRow& row, float cx, float cy, floa
     D2D1_COLOR_F bg = col;
     bg.a = theme_.is_dark ? 0.18f : 0.12f;
     brush_->SetColor(bg);
-    rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - hs, cy - hs, cx + hs, cy + hs), 5.0f, 5.0f), brush_.Get());
+    rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - hs, cy - hs, cx + hs, cy + hs), 6.0f, 6.0f), brush_.Get());
     brush_->SetColor(col);
     if (row.kind == GS_ASSET_DIRECTORY) {
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 3.0f, cx + 5.5f, cy + 4.5f), 1.5f, 1.5f), brush_.Get(), 1.4f);
@@ -888,33 +998,92 @@ void MainWindow::draw_asset_icon(const UiAssetRow& row, float cx, float cy, floa
 void MainWindow::draw_dashboard(float w, float top, float bottom) {
     auto stats = core_ ? core_->get_dashboard_stats() : gs_dashboard_stats{};
     auto st = core_ ? core_->get_status() : EngineUiStatus{};
-    float content_w = std::min(w - kPadX * 2.0f, 960.0f);
-    float x0 = (w - content_w) * 0.5f;
-    float y = top + 34.0f;
-    if (bottom - top < 200.0f) return;
+    const float avail_h = std::max(1.0f, bottom - top);
+    const float content_w = std::min(w - kPadX * 2.0f, 980.0f);
+    const float x0 = (w - content_w) * 0.5f;
 
+    const bool is_empty = (stats.num_containers == 0 && stats.num_datasets == 0 && stats.num_files == 0 && !st.is_building);
+
+    if (is_empty) {
+        // Polished empty-state onboarding hero card (never blank!)
+        float card_w = std::min(content_w, 600.0f);
+        float card_h = std::min(avail_h - 40.0f, 320.0f);
+        float cx = (w - card_w) * 0.5f;
+        float cy = top + std::max(16.0f, (avail_h - card_h) * 0.42f);
+
+        D2D1_RECT_F hr = D2D1::RectF(cx, cy, cx + card_w, cy + card_h);
+        brush_->SetColor(theme_.card);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(hr, ThemeTokens::kRadiusLarge, ThemeTokens::kRadiusLarge), brush_.Get());
+        brush_->SetColor(theme_.card_border);
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(hr, ThemeTokens::kRadiusLarge, ThemeTokens::kRadiusLarge), brush_.Get(), 1.0f);
+
+        float mid_x = (hr.left + hr.right) * 0.5f;
+        float icon_y = hr.top + 58.0f;
+        D2D1_COLOR_F halo = theme_.accent;
+        halo.a = theme_.is_dark ? 0.16f : 0.10f;
+        brush_->SetColor(halo);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mid_x - 30.0f, icon_y - 30.0f, mid_x + 30.0f, icon_y + 30.0f), 16.0f, 16.0f), brush_.Get());
+        brush_->SetColor(theme_.accent);
+        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(mid_x - 2.0f, icon_y - 2.0f), 11.0f, 11.0f), brush_.Get(), 2.4f);
+        rt_->DrawLine(D2D1::Point2F(mid_x + 6.0f, icon_y + 6.0f), D2D1::Point2F(mid_x + 14.0f, icon_y + 14.0f), brush_.Get(), 2.4f);
+
+        fmt_title_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        brush_->SetColor(theme_.text);
+        const wchar_t* hero_t = L"瞬时检索您的地理空间资产";
+        rt_->DrawTextW(hero_t, static_cast<UINT32>(std::wcslen(hero_t)), fmt_title_.Get(),
+            D2D1::RectF(hr.left + 24.0f, icon_y + 42.0f, hr.right - 24.0f, icon_y + 72.0f), brush_.Get());
+        fmt_title_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        fmt_body_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        brush_->SetColor(theme_.muted);
+        const wchar_t* hero_s = L"支持 FileGDB / PersonalGDB / Shapefile、中文拼音与工程文档 · < 1 MB 原生极速引擎";
+        rt_->DrawTextW(hero_s, static_cast<UINT32>(std::wcslen(hero_s)), fmt_body_.Get(),
+            D2D1::RectF(hr.left + 24.0f, icon_y + 74.0f, hr.right - 24.0f, icon_y + 100.0f), brush_.Get());
+        fmt_body_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        // Primary CTA button
+        D2D1_RECT_F cta_r = D2D1::RectF(mid_x - 108.0f, icon_y + 122.0f, mid_x + 108.0f, icon_y + 162.0f);
+        hit_rects_.push_back({cta_r, kBtnHeroAddSource});
+        draw_accent_button(cta_r, L"选择数据目录并建立索引", hovered_btn_ == kBtnHeroAddSource, fmt_center_.Get());
+
+        // Subtle feature chips at bottom of hero card
+        if (card_h >= 290.0f) {
+            const wchar_t* feats[] = {L"微秒级倒排检索", L"拼音首字母 / 同义词", L"USN 实时增量监听"};
+            float fx = mid_x - 208.0f;
+            float fy = hr.bottom - 52.0f;
+            for (int i = 0; i < 3; ++i) {
+                D2D1_RECT_F fr = D2D1::RectF(fx, fy, fx + 132.0f, fy + 28.0f);
+                brush_->SetColor(theme_.surface_subtle);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(fr, 14.0f, 14.0f), brush_.Get());
+                brush_->SetColor(theme_.muted);
+                rt_->DrawTextW(feats[i], static_cast<UINT32>(std::wcslen(feats[i])), fmt_center_.Get(), fr, brush_.Get());
+                fx += 142.0f;
+            }
+        }
+        return;
+    }
+
+    float y = top + 28.0f;
     brush_->SetColor(theme_.text);
     const wchar_t* heading = L"索引资产概览";
     rt_->DrawTextW(heading, static_cast<UINT32>(std::wcslen(heading)), fmt_title_.Get(),
         D2D1::RectF(x0, y, x0 + content_w, y + 26.0f), brush_.Get());
 
     brush_->SetColor(theme_.muted);
-    std::wstring sub = st.source_summary.empty()
-        ? L"点击右上角「+ 添加源」选择本地数据目录 · 按 Ctrl+Shift+F 随时唤起快速搜索 HUD"
-        : (L"数据源：" + st.source_summary + L"  ·  " + st.status_text + L"  ·  Ctrl+Shift+F 快速唤起");
+    std::wstring sub = L"数据源：" + (st.source_summary.empty() ? L"未配置" : st.source_summary) + L"  ·  " + st.status_text;
     rt_->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()), fmt_small_.Get(),
         D2D1::RectF(x0, y + 26.0f, x0 + content_w, y + 48.0f), brush_.Get());
 
-    y += 66.0f;
+    y += 64.0f;
     const float gap = 14.0f;
     const float card_w = (content_w - gap * 3.0f) * 0.25f;
-    const float card_h = 98.0f;
+    const float card_h = 108.0f;
     struct CardInfo { const wchar_t* label; uint64_t val; std::wstring detail; D2D1_COLOR_F accent; };
     CardInfo cards[4] = {
         {L"GIS 容器", stats.num_containers, L"SHP " + std::to_wstring(stats.num_shapefiles) + L" · GDB " + std::to_wstring(stats.num_filegdb) + L" · MDB " + std::to_wstring(stats.num_personalgdb), theme_.icon_gdb},
-        {L"矢量/表数据集", stats.num_datasets, L"支持物理名 / 别名 / 拼音检索", theme_.icon_shp},
+        {L"矢量/表数据集", stats.num_datasets, L"支持物理名 / 别名 / 拼音", theme_.icon_shp},
         {L"通用/工程文件", stats.num_files, L"CAD / 影像 / 文档 / 脚本", theme_.icon_file},
-        {L"目录节点", stats.num_directories, L"实时 USN 监听增量同步", theme_.icon_dir}
+        {L"目录节点", stats.num_directories, L"实时 USN 增量同步", theme_.icon_dir}
     };
     for (int i = 0; i < 4; ++i) {
         D2D1_RECT_F cr = D2D1::RectF(x0 + i * (card_w + gap), y, x0 + i * (card_w + gap) + card_w, y + card_h);
@@ -928,21 +1097,21 @@ void MainWindow::draw_dashboard(float w, float top, float bottom) {
         rt_->DrawTextW(cards[i].label, static_cast<UINT32>(std::wcslen(cards[i].label)), fmt_small_.Get(), D2D1::RectF(cr.left + 28.0f, cr.top + 14.0f, cr.right - 14.0f, cr.top + 32.0f), brush_.Get());
         std::wstring val_s = format_count(cards[i].val);
         brush_->SetColor(theme_.text);
-        rt_->DrawTextW(val_s.c_str(), static_cast<UINT32>(val_s.size()), fmt_metric_.Get(), D2D1::RectF(cr.left + 16.0f, cr.top + 36.0f, cr.right - 14.0f, cr.top + 70.0f), brush_.Get());
+        rt_->DrawTextW(val_s.c_str(), static_cast<UINT32>(val_s.size()), fmt_metric_.Get(), D2D1::RectF(cr.left + 16.0f, cr.top + 38.0f, cr.right - 14.0f, cr.top + 74.0f), brush_.Get());
         brush_->SetColor(theme_.muted);
-        rt_->DrawTextW(cards[i].detail.c_str(), static_cast<UINT32>(cards[i].detail.size()), fmt_small_.Get(), D2D1::RectF(cr.left + 16.0f, cr.top + 72.0f, cr.right - 14.0f, cr.bottom - 10.0f), brush_.Get());
+        rt_->DrawTextW(cards[i].detail.c_str(), static_cast<UINT32>(cards[i].detail.size()), fmt_small_.Get(), D2D1::RectF(cr.left + 16.0f, cr.top + 78.0f, cr.right - 14.0f, cr.bottom - 12.0f), brush_.Get());
     }
 
-    y += card_h + 20.0f;
-    if (y + 130.0f < bottom && stats.num_datasets > 0) {
-        D2D1_RECT_F gr = D2D1::RectF(x0, y, x0 + content_w, y + 128.0f);
+    y += card_h + 18.0f;
+    if (y + 132.0f < bottom && stats.num_datasets > 0) {
+        D2D1_RECT_F gr = D2D1::RectF(x0, y, x0 + content_w, y + 132.0f);
         brush_->SetColor(theme_.card);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(gr, ThemeTokens::kRadiusMedium, ThemeTokens::kRadiusMedium), brush_.Get());
         brush_->SetColor(theme_.card_border);
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(gr, ThemeTokens::kRadiusMedium, ThemeTokens::kRadiusMedium), brush_.Get(), 1.0f);
         brush_->SetColor(theme_.text);
         const wchar_t* gh = L"几何类型分布";
-        rt_->DrawTextW(gh, static_cast<UINT32>(std::wcslen(gh)), fmt_body_bold_.Get(), D2D1::RectF(gr.left + 18.0f, gr.top + 14.0f, gr.right - 18.0f, gr.top + 34.0f), brush_.Get());
+        rt_->DrawTextW(gh, static_cast<UINT32>(std::wcslen(gh)), fmt_body_bold_.Get(), D2D1::RectF(gr.left + 20.0f, gr.top + 16.0f, gr.right - 20.0f, gr.top + 36.0f), brush_.Get());
 
         struct GeomBar { const wchar_t* name; uint64_t count; };
         GeomBar bars[] = {
@@ -951,10 +1120,10 @@ void MainWindow::draw_dashboard(float w, float top, float bottom) {
             {L"点 (Point)",    stats.geom_counts[GS_GEOM_POINT] + stats.geom_counts[GS_GEOM_MULTIPOINT]},
             {L"表 (Table)",    stats.geom_counts[GS_GEOM_TABLE]}
         };
-        float bw = (content_w - 36.0f - 48.0f) * 0.25f;
+        float bw = (content_w - 40.0f - 48.0f) * 0.25f;
         for (int i = 0; i < 4; ++i) {
-            float bx = gr.left + 18.0f + i * (bw + 16.0f);
-            float by = gr.top + 52.0f;
+            float bx = gr.left + 20.0f + i * (bw + 16.0f);
+            float by = gr.top + 54.0f;
             float ratio = static_cast<float>(bars[i].count) / static_cast<float>(std::max<uint64_t>(1, stats.num_datasets));
             brush_->SetColor(theme_.muted);
             rt_->DrawTextW(bars[i].name, static_cast<UINT32>(std::wcslen(bars[i].name)), fmt_small_.Get(), D2D1::RectF(bx, by, bx + bw, by + 18.0f), brush_.Get());
@@ -966,7 +1135,7 @@ void MainWindow::draw_dashboard(float w, float top, float bottom) {
             }
             std::wstring cnt = format_count(bars[i].count);
             brush_->SetColor(theme_.text);
-            rt_->DrawTextW(cnt.c_str(), static_cast<UINT32>(cnt.size()), fmt_body_bold_.Get(), D2D1::RectF(bx, by + 38.0f, bx + bw, by + 58.0f), brush_.Get());
+            rt_->DrawTextW(cnt.c_str(), static_cast<UINT32>(cnt.size()), fmt_body_bold_.Get(), D2D1::RectF(bx, by + 40.0f, bx + bw, by + 60.0f), brush_.Get());
         }
     }
 }
@@ -978,14 +1147,14 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
 
     float col_name_l = kPadX;
     float col_time_r = table_w - kPadX - 10.0f;
-    float col_time_l = col_time_r - 122.0f;
-    float col_size_l = col_time_l - 76.0f;
-    float col_kind_l = col_size_l - 78.0f;
-    float col_name_r = std::max(col_name_l + 150.0f, col_kind_l - 12.0f);
+    float col_time_l = col_time_r - 126.0f;
+    float col_size_l = col_time_l - 80.0f;
+    float col_kind_l = col_size_l - 82.0f;
+    float col_name_r = std::max(col_name_l + 180.0f, col_kind_l - 12.0f);
 
     brush_->SetColor(theme_.muted);
-    rt_->DrawTextW(L"名称 / 路径", 7, fmt_small_.Get(), D2D1::RectF(col_name_l + 30.0f, top, col_name_r, top + kTableHeaderHeight), brush_.Get());
-    if (col_kind_l > col_name_l + 160.0f) {
+    rt_->DrawTextW(L"名称 / 路径", 7, fmt_small_.Get(), D2D1::RectF(col_name_l + 34.0f, top, col_name_r, top + kTableHeaderHeight), brush_.Get());
+    if (col_kind_l > col_name_l + 180.0f) {
         rt_->DrawTextW(L"类型", 2, fmt_small_.Get(), D2D1::RectF(col_kind_l, top, col_size_l - 8.0f, top + kTableHeaderHeight), brush_.Get());
         rt_->DrawTextW(L"大小", 2, fmt_small_.Get(), D2D1::RectF(col_size_l, top, col_time_l - 8.0f, top + kTableHeaderHeight), brush_.Get());
         rt_->DrawTextW(L"修改时间", 4, fmt_small_.Get(), D2D1::RectF(col_time_l, top, col_time_r, top + kTableHeaderHeight), brush_.Get());
@@ -1018,7 +1187,7 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
         float ry = list_top + static_cast<float>(i) * kRowHeight - scroll_y_;
         const auto& row = snap->rows[i];
 
-        D2D1_RECT_F row_r = D2D1::RectF(8.0f, ry + 1.0f, table_w - 12.0f, ry + kRowHeight - 1.0f);
+        D2D1_RECT_F row_r = D2D1::RectF(10.0f, ry + 2.0f, table_w - 14.0f, ry + kRowHeight - 2.0f);
         if (static_cast<int>(i) == selected_row_) {
             brush_->SetColor(theme_.selection);
             rt_->FillRoundedRectangle(D2D1::RoundedRect(row_r, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall), brush_.Get());
@@ -1027,16 +1196,16 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
             rt_->FillRoundedRectangle(D2D1::RoundedRect(row_r, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall), brush_.Get());
         }
 
-        draw_asset_icon(row, col_name_l + 11.0f, ry + kRowHeight * 0.5f, 22.0f);
+        draw_asset_icon(row, col_name_l + 12.0f, ry + kRowHeight * 0.5f, 24.0f);
         draw_highlighted_text(row.display_name, current_query_, fmt_body_bold_.Get(),
-            D2D1::RectF(col_name_l + 30.0f, ry + 4.0f, col_name_r, ry + 22.0f));
+            D2D1::RectF(col_name_l + 34.0f, ry + 5.0f, col_name_r, ry + 24.0f));
 
         brush_->SetColor(theme_.muted);
         const std::wstring& sub = row.full_path.empty() ? row.secondary_name : row.full_path;
         rt_->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()), fmt_small_.Get(),
-            D2D1::RectF(col_name_l + 30.0f, ry + 21.0f, col_name_r, ry + 38.0f), brush_.Get());
+            D2D1::RectF(col_name_l + 34.0f, ry + 23.0f, col_name_r, ry + 41.0f), brush_.Get());
 
-        if (col_kind_l > col_name_l + 160.0f) {
+        if (col_kind_l > col_name_l + 180.0f) {
             const wchar_t* badge = kind_badge_text(row);
             rt_->DrawTextW(badge, static_cast<UINT32>(std::wcslen(badge)), fmt_small_.Get(), D2D1::RectF(col_kind_l, ry, col_size_l - 8.0f, ry + kRowHeight), brush_.Get());
             std::wstring sz_s = format_bytes(row.file_size);
@@ -1054,7 +1223,7 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
         D2D1_COLOR_F sc = theme_.muted;
         sc.a = 0.35f;
         brush_->SetColor(sc);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(table_w - 7.0f, thumb_y, table_w - 3.0f, thumb_y + thumb_h), 2.0f, 2.0f), brush_.Get());
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(table_w - 8.0f, thumb_y, table_w - 4.0f, thumb_y + thumb_h), 2.0f, 2.0f), brush_.Get());
     }
 }
 
@@ -1070,8 +1239,7 @@ void MainWindow::draw_details_drawer(float w, float top, float bottom) {
     brush_->SetColor(theme_.line);
     rt_->DrawLine(D2D1::Point2F(left, top), D2D1::Point2F(left, bottom), brush_.Get(), 1.0f);
 
-    // Close button
-    D2D1_RECT_F close_r = D2D1::RectF(w - 34.0f, top + 10.0f, w - 10.0f, top + 34.0f);
+    D2D1_RECT_F close_r = D2D1::RectF(w - 36.0f, top + 12.0f, w - 12.0f, top + 36.0f);
     hit_rects_.push_back({close_r, kBtnDrawerClose});
     if (hovered_btn_ == kBtnDrawerClose) {
         brush_->SetColor(theme_.hover);
@@ -1086,16 +1254,16 @@ void MainWindow::draw_details_drawer(float w, float top, float bottom) {
     draw_asset_icon(row, left + 30.0f, top + 30.0f, 30.0f);
     brush_->SetColor(theme_.text);
     rt_->DrawTextW(row.display_name.c_str(), static_cast<UINT32>(row.display_name.size()), fmt_title_.Get(),
-        D2D1::RectF(left + 52.0f, top + 14.0f, w - 38.0f, top + 44.0f), brush_.Get());
+        D2D1::RectF(left + 52.0f, top + 14.0f, w - 40.0f, top + 46.0f), brush_.Get());
 
-    float y = top + 60.0f;
+    float y = top + 64.0f;
     auto draw_kv = [&](const wchar_t* k, const std::wstring& v) {
-        if (y + 38.0f > bottom - 56.0f) return;
+        if (y + 38.0f > bottom - 60.0f) return;
         brush_->SetColor(theme_.muted);
-        rt_->DrawTextW(k, static_cast<UINT32>(std::wcslen(k)), fmt_small_.Get(), D2D1::RectF(left + 16.0f, y, w - 16.0f, y + 16.0f), brush_.Get());
+        rt_->DrawTextW(k, static_cast<UINT32>(std::wcslen(k)), fmt_small_.Get(), D2D1::RectF(left + 18.0f, y, w - 18.0f, y + 16.0f), brush_.Get());
         brush_->SetColor(theme_.text);
-        rt_->DrawTextW(v.c_str(), static_cast<UINT32>(v.size()), fmt_body_.Get(), D2D1::RectF(left + 16.0f, y + 16.0f, w - 16.0f, y + 36.0f), brush_.Get());
-        y += 44.0f;
+        rt_->DrawTextW(v.c_str(), static_cast<UINT32>(v.size()), fmt_body_.Get(), D2D1::RectF(left + 18.0f, y + 16.0f, w - 18.0f, y + 36.0f), brush_.Get());
+        y += 46.0f;
     };
 
     draw_kv(L"资产类型", kind_badge_text(row));
@@ -1115,13 +1283,12 @@ void MainWindow::draw_details_drawer(float w, float top, float bottom) {
     }
     draw_kv(L"位置路径", row.full_path.empty() ? L"-" : row.full_path);
 
-    // Bottom action buttons
-    float btn_y = bottom - 48.0f;
-    D2D1_RECT_F open_r = D2D1::RectF(left + 16.0f, btn_y, left + 136.0f, btn_y + 32.0f);
-    D2D1_RECT_F copy_r = D2D1::RectF(left + 146.0f, btn_y, w - 16.0f, btn_y + 32.0f);
+    float btn_y = bottom - 50.0f;
+    D2D1_RECT_F open_r = D2D1::RectF(left + 18.0f, btn_y, left + 140.0f, btn_y + 34.0f);
+    D2D1_RECT_F copy_r = D2D1::RectF(left + 150.0f, btn_y, w - 18.0f, btn_y + 34.0f);
     hit_rects_.push_back({open_r, kBtnDrawerOpen});
     hit_rects_.push_back({copy_r, kBtnDrawerCopy});
-    draw_rounded_button(open_r, row.kind == GS_ASSET_GIS_DATASET ? L"定位文件" : L"打开", true, hovered_btn_ == kBtnDrawerOpen, fmt_center_.Get());
+    draw_accent_button(open_r, row.kind == GS_ASSET_GIS_DATASET ? L"定位文件" : L"打开", hovered_btn_ == kBtnDrawerOpen, fmt_center_.Get());
     draw_rounded_button(copy_r, L"复制路径", false, hovered_btn_ == kBtnDrawerCopy, fmt_center_.Get());
 }
 
@@ -1147,15 +1314,18 @@ void MainWindow::draw_status_bar(float w, float h) {
         left = st.status_text;
     }
 
+    const float right_w = 240.0f;
     brush_->SetColor(theme_.muted);
-    rt_->DrawTextW(left.c_str(), static_cast<UINT32>(left.size()), fmt_small_.Get(), D2D1::RectF(kPadX, top, w - 280.0f, h), brush_.Get());
+    rt_->DrawTextW(left.c_str(), static_cast<UINT32>(left.size()), fmt_small_.Get(),
+        D2D1::RectF(kPadX, top, std::max(kPadX + 100.0f, w - right_w - kPadX), h), brush_.Get());
 
     wchar_t right_buf[128]{};
     std::swprintf(right_buf, 128, L"SDK 0.7.0  ·  %llu 数据集 / %llu 文件",
         static_cast<unsigned long long>(st.num_datasets),
         static_cast<unsigned long long>(st.num_files));
     fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-    rt_->DrawTextW(right_buf, static_cast<UINT32>(std::wcslen(right_buf)), fmt_small_.Get(), D2D1::RectF(w - 280.0f, top, w - kPadX, h), brush_.Get());
+    rt_->DrawTextW(right_buf, static_cast<UINT32>(std::wcslen(right_buf)), fmt_small_.Get(),
+        D2D1::RectF(w - right_w - kPadX, top, w - kPadX, h), brush_.Get());
     fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 }
 
@@ -1171,15 +1341,14 @@ void MainWindow::render() {
     draw_header(sz.width);
     draw_chips(sz.width);
 
-    float content_top = 97.0f;
     float content_bottom = sz.height - kStatusBarHeight;
     if (current_query_.empty()) {
-        draw_dashboard(sz.width, content_top, content_bottom);
+        draw_dashboard(sz.width, kContentTop, content_bottom);
     } else {
-        float table_w = (drawer_open_ && selected_row_ >= 0 && sz.width > 680.0f) ? (sz.width - kDrawerWidth) : sz.width;
-        draw_results_table(table_w, content_top, content_bottom);
+        float table_w = (drawer_open_ && selected_row_ >= 0 && sz.width > 740.0f) ? (sz.width - kDrawerWidth) : sz.width;
+        draw_results_table(table_w, kContentTop, content_bottom);
         if (table_w < sz.width) {
-            draw_details_drawer(sz.width, content_top, content_bottom);
+            draw_details_drawer(sz.width, kContentTop, content_bottom);
         }
     }
     draw_status_bar(sz.width, sz.height);

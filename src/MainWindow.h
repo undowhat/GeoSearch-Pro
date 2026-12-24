@@ -38,6 +38,7 @@ private:
         kBtnAddSource = 10,
         kBtnThemeToggle = 11,
         kBtnClearSearch = 12,
+        kBtnHeroAddSource = 13,
         kBtnDrawerClose = 20,
         kBtnDrawerOpen = 21,
         kBtnDrawerCopy = 22
@@ -69,6 +70,7 @@ private:
     void draw_asset_icon(const UiAssetRow& row, float cx, float cy, float size);
     void draw_highlighted_text(const std::wstring& text, const std::wstring& query, IDWriteTextFormat* fmt, const D2D1_RECT_F& rect);
     void draw_rounded_button(const D2D1_RECT_F& r, const wchar_t* label, bool active, bool hovered, IDWriteTextFormat* fmt);
+    void draw_accent_button(const D2D1_RECT_F& r, const wchar_t* label, bool hovered, IDWriteTextFormat* fmt);
 
     void on_search_text_changed();
     void on_mouse_move(float x, float y);
