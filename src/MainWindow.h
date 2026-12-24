@@ -1,0 +1,111 @@
+#pragma once
+
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "CoreHost.h"
+#include "ThemeTokens.h"
+
+namespace gsnative {
+
+class MainWindow {
+public:
+    MainWindow();
+    ~MainWindow();
+
+    bool create(HINSTANCE hinstance, int ncmdshow, const std::wstring& initial_index_path);
+    HWND hwnd() const noexcept { return hwnd_; }
+
+private:
+    struct HitRect {
+        D2D1_RECT_F rect{};
+        int id{0};
+    };
+
+    enum ChipId : int {
+        kChipAll = 0,
+        kChipDatasets,
+        kChipContainers,
+        kChipFiles,
+        kBtnAddSource = 10,
+        kBtnThemeToggle = 11,
+        kBtnClearSearch = 12
+    };
+
+    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    static LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR uid, DWORD_PTR ref);
+    LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam);
+
+    void create_device_independent();
+    void create_device_resources();
+    void discard_device_resources();
+    void apply_dwm_theme();
+    void layout_child_controls();
+    void update_dpi(UINT dpi);
+
+    void render();
+    void draw_header(float w);
+    void draw_chips(float w);
+    void draw_dashboard(float w, float top, float bottom);
+    void draw_results_table(float w, float top, float bottom);
+    void draw_status_bar(float w, float h);
+    void draw_asset_icon(const UiAssetRow& row, float cx, float cy, float size);
+    void draw_rounded_button(const D2D1_RECT_F& r, const wchar_t* label, bool active, bool hovered, IDWriteTextFormat* fmt);
+
+    void on_search_text_changed();
+    void on_mouse_move(float x, float y);
+    void on_mouse_down(float x, float y, bool is_double_click);
+    void on_mouse_wheel(short delta);
+    void open_selected_item(bool locate_only);
+    void prompt_add_source_folder();
+
+    uint32_t current_kind_mask() const noexcept;
+    void clamp_scroll();
+
+    HINSTANCE hinstance_{nullptr};
+    HWND hwnd_{nullptr};
+    HWND search_edit_{nullptr};
+    HFONT edit_font_{nullptr};
+    HBRUSH edit_bg_brush_{nullptr};
+
+    UINT dpi_{96};
+    float dpi_scale_{1.0f};
+    ThemeTokens theme_{};
+    bool follow_system_theme_{true};
+
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_factory_;
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> rt_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_title_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_bold_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_metric_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_center_;
+
+    std::unique_ptr<CoreHost> core_;
+
+    // UI state
+    std::wstring current_query_;
+    int active_chip_{kChipAll};
+    int hovered_btn_{-1};
+    int hovered_row_{-1};
+    int selected_row_{-1};
+    float scroll_y_{0.0f};
+    float max_scroll_y_{0.0f};
+    float last_table_top_{124.0f};
+    float last_table_bottom_{600.0f};
+
+    D2D1_RECT_F search_pill_rect_{};
+    std::vector<HitRect> hit_rects_;
+};
+
+} // namespace gsnative
