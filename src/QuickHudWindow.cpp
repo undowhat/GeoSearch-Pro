@@ -168,7 +168,7 @@ void QuickHudWindow::show() {
     SendMessageW(edit_, EM_SETSEL, 0, -1);
     visible_ = true;
     if (!query_.empty() && core_) {
-        core_->submit_search(query_, GS_ASSET_KIND_MASK_ALL, 20, hwnd_);
+        core_->submit_search(query_, GS_ASSET_KIND_MASK_ALL, 20, 0, hwnd_);
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -266,7 +266,7 @@ LRESULT QuickHudWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 query_.assign(static_cast<size_t>(std::max(0, len)), L'\0');
                 if (len > 0) GetWindowTextW(edit_, query_.data(), len + 1);
                 selected_row_ = 0;
-                if (core_) core_->submit_search(query_, GS_ASSET_KIND_MASK_ALL, 20, hwnd_);
+                if (core_) core_->submit_search(query_, GS_ASSET_KIND_MASK_ALL, 20, 0, hwnd_);
                 if (query_.empty()) resize_to_results(0);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;

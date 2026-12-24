@@ -14,6 +14,8 @@ find_package(GeoSearch 0.7.0 EXACT CONFIG REQUIRED
 
 add_executable(GeoSearchNative WIN32
     src/main.cpp
+    src/AppSettings.h
+    src/AppSettings.cpp
     src/ThemeTokens.h
     src/CoreHost.h
     src/CoreHost.cpp

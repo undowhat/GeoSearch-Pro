@@ -1,6 +1,7 @@
 #include "CoreHost.h"
 
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 
 namespace gsnative {
@@ -15,6 +16,38 @@ std::wstring default_index_path() {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return (dir / L"index.gix").wstring();
+}
+
+std::wstring leaf_name(const std::wstring& path) {
+    if (path.empty()) return path;
+    std::filesystem::path p(path);
+    auto fn = p.filename().wstring();
+    return fn.empty() ? path : fn;
+}
+
+std::wstring fmt_duration(double sec) {
+    wchar_t buf[32]{};
+    if (sec < 10.0) std::swprintf(buf, 32, L"%.2f s", sec);
+    else std::swprintf(buf, 32, L"%.1f s", sec);
+    return buf;
+}
+
+std::wstring fmt_bytes_short(uint64_t bytes) {
+    if (bytes == 0) return L"0 B";
+    const wchar_t* u[] = {L"B", L"KB", L"MB", L"GB"};
+    double v = static_cast<double>(bytes);
+    int idx = 0;
+    while (v >= 1024.0 && idx < 3) { v /= 1024.0; ++idx; }
+    wchar_t buf[32]{};
+    std::swprintf(buf, 32, idx == 0 ? L"%.0f %s" : L"%.1f %s", v, u[idx]);
+    return buf;
+}
+
+std::wstring fmt_signed_delta(int64_t d) {
+    wchar_t buf[32]{};
+    if (d > 0) std::swprintf(buf, 32, L"+%lld", static_cast<long long>(d));
+    else std::swprintf(buf, 32, L"%lld", static_cast<long long>(d));
+    return buf;
 }
 
 } // namespace
@@ -66,19 +99,58 @@ void CoreHost::stop() {
     }
 }
 
-void CoreHost::submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit, HWND target_hwnd) {
+void CoreHost::dismiss_toast() {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    task_state_.has_toast = false;
+    task_state_.toast_text.clear();
+}
+
+void CoreHost::submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit, uint32_t flags, HWND target_hwnd) {
     const uint64_t seq = latest_query_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-    // Immediately cancel any in-flight native query (< 1 ms abort!)
     if (cancel_token_) {
         gs_cancel_token_cancel(cancel_token_);
     }
     {
         std::lock_guard<std::mutex> lk(queue_mutex_);
-        pending_search_ = PendingSearch{seq, std::move(query), kind_mask, limit, target_hwnd ? target_hwnd : notify_hwnd_};
+        pending_search_ = PendingSearch{seq, std::move(query), kind_mask, limit, flags, target_hwnd ? target_hwnd : notify_hwnd_};
         has_pending_search_ = true;
     }
     queue_cv_.notify_one();
 }
+
+void CoreHost::enqueue_maint(MaintTask task) {
+    size_t q_len = 0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mutex_);
+        maint_queue_.push_back(std::move(task));
+        q_len = maint_queue_.size();
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        task_state_.queued_count = q_len;
+    }
+    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_TASK_UPDATE, 0, 0);
+    queue_cv_.notify_one();
+}
+
+void CoreHost::request_add_source(std::wstring path) {
+    if (path.empty()) return;
+    if (cancel_token_) gs_cancel_token_cancel(cancel_token_);
+    enqueue_maint({MaintOp::AddSource, std::move(path)});
+}
+
+void CoreHost::request_remove_source(std::wstring path) {
+    if (path.empty()) return;
+    if (cancel_token_) gs_cancel_token_cancel(cancel_token_);
+    enqueue_maint({MaintOp::RemoveSource, std::move(path)});
+}
+
+void CoreHost::request_update_index()     { enqueue_maint({MaintOp::Update, L""}); }
+void CoreHost::request_compact_index()    { enqueue_maint({MaintOp::Compact, L""}); }
+void CoreHost::request_verify_index()     { enqueue_maint({MaintOp::Verify, L""}); }
+void CoreHost::request_repair_index()     { enqueue_maint({MaintOp::Repair, L""}); }
+void CoreHost::request_refresh_dashboard(){ enqueue_maint({MaintOp::RefreshDashboard, L""}); }
+void CoreHost::request_refresh_diagnostics(){ enqueue_maint({MaintOp::RefreshDiagnostics, L""}); }
 
 void CoreHost::request_dataset_metadata(uint32_t dataset_id) {
     {
@@ -89,25 +161,37 @@ void CoreHost::request_dataset_metadata(uint32_t dataset_id) {
     queue_cv_.notify_one();
 }
 
-void CoreHost::request_build_source(std::wstring folder_path) {
-    if (folder_path.empty()) return;
-    if (cancel_token_) {
-        gs_cancel_token_cancel(cancel_token_);
-    }
+void CoreHost::set_task_busy(const std::wstring& phase, const std::wstring& target) {
     {
-        std::lock_guard<std::mutex> lk(queue_mutex_);
-        pending_build_folder_ = std::move(folder_path);
-        has_pending_build_ = true;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        task_state_.is_busy = true;
+        task_state_.phase_text = phase;
+        task_state_.target_path = target;
+        task_state_.start_tick_ms = GetTickCount64();
+        status_.is_building = true;
+        status_.status_text = phase + (target.empty() ? L"" : (L" · " + leaf_name(target)));
     }
-    queue_cv_.notify_one();
+    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_TASK_UPDATE, 1, 0);
 }
 
-void CoreHost::request_refresh_dashboard() {
+void CoreHost::set_task_done(const std::wstring& toast, bool is_error) {
     {
-        std::lock_guard<std::mutex> lk(queue_mutex_);
-        pending_dashboard_refresh_ = true;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        task_state_.is_busy = false;
+        task_state_.phase_text.clear();
+        task_state_.target_path.clear();
+        task_state_.has_toast = !toast.empty();
+        task_state_.toast_is_error = is_error;
+        task_state_.toast_text = toast;
+        task_state_.toast_tick_ms = GetTickCount64();
+        status_.is_building = false;
+        if (!status_.is_ready || (dashboard_stats_.num_datasets == 0 && dashboard_stats_.num_files == 0 && status_.source_count == 0)) {
+            status_.status_text = L"尚未添加索引源，点击右上角「+ 添加源」或直接拖入文件夹";
+        } else {
+            status_.status_text = status_.is_watching ? L"实时监听中" : L"索引就绪";
+        }
     }
-    queue_cv_.notify_one();
+    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_TASK_UPDATE, 0, 0);
 }
 
 void CoreHost::open_engine_internal(const std::wstring& index_path) {
@@ -137,68 +221,215 @@ void CoreHost::open_engine_internal(const std::wstring& index_path) {
     }
 
     gs_asset_search_context_create(engine_, 500, &search_ctx_);
-    refresh_dashboard_internal();
+    refresh_sources_internal();
+    refresh_dashboard_internal(true);
 
-    // Start background watcher if index already has sources
     if (gs_source_count(engine_) > 0) {
         gs_watch_start(engine_);
-        refresh_dashboard_internal();
+        refresh_dashboard_internal(true);
     }
 }
 
 void CoreHost::close_engine_internal() {
-    if (engine_) {
-        gs_watch_stop(engine_);
-    }
-    if (search_ctx_) {
-        gs_asset_search_context_free(search_ctx_);
-        search_ctx_ = nullptr;
-    }
-    if (engine_) {
-        gs_engine_close(engine_);
-        engine_ = nullptr;
-    }
-    if (cancel_token_) {
-        gs_cancel_token_free(cancel_token_);
-        cancel_token_ = nullptr;
-    }
+    if (engine_) gs_watch_stop(engine_);
+    if (search_ctx_) { gs_asset_search_context_free(search_ctx_); search_ctx_ = nullptr; }
+    if (engine_) { gs_engine_close(engine_); engine_ = nullptr; }
+    if (cancel_token_) { gs_cancel_token_free(cancel_token_); cancel_token_ = nullptr; }
 }
 
-void CoreHost::run_build_internal(const std::wstring& folder_path) {
+void CoreHost::refresh_sources_internal(const std::wstring& busy_path) {
     if (!engine_) return;
-    {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        status_.is_building = true;
-        status_.status_text = L"正在构建索引：" + folder_path;
-    }
-    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_STATUS_READY, 0, 0);
-
-    std::string folder_u8 = wide_to_utf8(folder_path);
-    gs_source_add(engine_, folder_u8.c_str());
-
-    gs_build_options bo{};
-    bo.struct_size = sizeof(gs_build_options);
-    bo.abi_version = GS_ABI_VERSION;
-    bo.target_path = folder_u8.c_str();
-    bo.use_mft_enum = GS_TRUE;
-    bo.extract_aliases = GS_TRUE;
-
-    gs_status st = gs_index_build(engine_, &bo);
-    if (st == GS_OK) {
-        gs_watch_start(engine_);
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        status_.is_building = false;
-        if (st != GS_OK) {
-            status_.status_text = L"索引构建失败：" + utf8_to_wide(gs_status_to_string(st));
+    std::vector<SourceEntryUi> list;
+    const uint32_t cnt = gs_source_count(engine_);
+    list.reserve(cnt);
+    char buf[1024]{};
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (gs_source_get(engine_, i, buf, sizeof(buf)) == GS_OK) {
+            SourceEntryUi se;
+            se.path = utf8_to_wide(buf);
+            se.display_name = leaf_name(se.path);
+            DWORD attrs = GetFileAttributesW(se.path.c_str());
+            se.is_online = (attrs != INVALID_FILE_ATTRIBUTES);
+            se.is_directory = se.is_online ? ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) : true;
+            se.is_busy = (!busy_path.empty() && _wcsicmp(se.path.c_str(), busy_path.c_str()) == 0);
+            list.push_back(std::move(se));
         }
     }
-    refresh_dashboard_internal();
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    sources_ = std::move(list);
+    status_.source_count = cnt;
 }
 
-void CoreHost::refresh_dashboard_internal() {
+void CoreHost::execute_maint_internal(const MaintTask& task) {
+    if (!engine_ && task.op != MaintOp::Repair) return;
+
+    auto get_last_err = [&]() -> std::wstring {
+        if (!engine_) return L"";
+        char ebuf[512]{};
+        if (gs_engine_get_last_error(engine_, ebuf, sizeof(ebuf)) == GS_OK && ebuf[0] != '\0') {
+            return utf8_to_wide(ebuf);
+        }
+        return L"";
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    gs_dashboard_stats before{};
+    before.struct_size = sizeof(before);
+    if (engine_) gs_engine_get_dashboard_stats(engine_, &before);
+
+    switch (task.op) {
+        case MaintOp::AddSource: {
+            DWORD attrs = GetFileAttributesW(task.path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                set_task_done(L"无法访问路径：" + task.path, true);
+                return;
+            }
+
+            set_task_busy(L"正在扫描并解析地理资产与文件", task.path);
+            std::string p_u8 = wide_to_utf8(task.path);
+            uint32_t prev_src_cnt = gs_source_count(engine_);
+            gs_status st_add = gs_source_add(engine_, p_u8.c_str());
+            if (st_add != GS_OK) {
+                set_task_done(L"添加源失败：" + utf8_to_wide(gs_status_to_string(st_add)), true);
+                return;
+            }
+            refresh_sources_internal(task.path);
+
+            gs_status st = GS_OK;
+            if (prev_src_cnt == 0 || (before.num_datasets == 0 && before.num_files == 0 && before.num_containers == 0)) {
+                gs_build_options bo{};
+                bo.struct_size = sizeof(bo);
+                bo.abi_version = GS_ABI_VERSION;
+                bo.target_path = p_u8.c_str();
+                bo.use_mft_enum = GS_TRUE;
+                bo.extract_aliases = GS_TRUE;
+                st = gs_index_build(engine_, &bo);
+            } else {
+                st = gs_index_update(engine_);
+            }
+
+            if (st == GS_OK) {
+                gs_watch_start(engine_);
+                refresh_sources_internal();
+                refresh_dashboard_internal(true);
+
+                gs_dashboard_stats after = get_dashboard_stats();
+                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                int64_t dc = static_cast<int64_t>(after.num_containers) - static_cast<int64_t>(before.num_containers);
+                int64_t dd = static_cast<int64_t>(after.num_datasets) - static_cast<int64_t>(before.num_datasets);
+                int64_t df = static_cast<int64_t>(after.num_files) - static_cast<int64_t>(before.num_files);
+
+                set_task_done(
+                    L"已读取「" + leaf_name(task.path) + L"」· 容器 " + fmt_signed_delta(dc) +
+                    L" / 图层 " + fmt_signed_delta(dd) + L" / 文件 " + fmt_signed_delta(df) +
+                    L" · 用时 " + fmt_duration(sec),
+                    false);
+            } else {
+                refresh_sources_internal();
+                std::wstring err = get_last_err();
+                set_task_done(L"索引失败：" + (err.empty() ? utf8_to_wide(gs_status_to_string(st)) : err), true);
+            }
+            break;
+        }
+        case MaintOp::RemoveSource: {
+            set_task_busy(L"正在移除数据源并同步索引", task.path);
+            std::string p_u8 = wide_to_utf8(task.path);
+            gs_status st_rm = gs_source_remove(engine_, p_u8.c_str());
+            if (st_rm != GS_OK) {
+                set_task_done(L"移除源失败：" + utf8_to_wide(gs_status_to_string(st_rm)), true);
+                return;
+            }
+            gs_status st = gs_index_update(engine_);
+            refresh_sources_internal();
+            refresh_dashboard_internal(true);
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (st == GS_OK) {
+                set_task_done(L"已移除「" + leaf_name(task.path) + L"」并完成索引同步 · 用时 " + fmt_duration(sec), false);
+            } else {
+                set_task_done(L"已移除源，但更新索引时出错：" + utf8_to_wide(gs_status_to_string(st)), true);
+            }
+            break;
+        }
+        case MaintOp::Update: {
+            set_task_busy(L"正在增量更新全部索引源", L"");
+            gs_status st = gs_index_update(engine_);
+            refresh_sources_internal();
+            refresh_dashboard_internal(true);
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (st == GS_OK) {
+                gs_dashboard_stats after = get_dashboard_stats();
+                int64_t dd = static_cast<int64_t>(after.num_datasets) - static_cast<int64_t>(before.num_datasets);
+                int64_t df = static_cast<int64_t>(after.num_files) - static_cast<int64_t>(before.num_files);
+                set_task_done(L"增量更新完成 · 图层 " + fmt_signed_delta(dd) + L" / 文件 " + fmt_signed_delta(df) + L" · 用时 " + fmt_duration(sec), false);
+            } else {
+                set_task_done(L"更新失败：" + utf8_to_wide(gs_status_to_string(st)), true);
+            }
+            break;
+        }
+        case MaintOp::Compact: {
+            set_task_busy(L"正在压缩与回收索引碎片", L"");
+            gs_status st = gs_index_compact(engine_);
+            refresh_dashboard_internal(true);
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            set_task_done(
+                st == GS_OK ? (L"索引压缩优化完成 · 用时 " + fmt_duration(sec))
+                            : (L"索引压缩失败：" + utf8_to_wide(gs_status_to_string(st))),
+                st != GS_OK);
+            break;
+        }
+        case MaintOp::Verify: {
+            set_task_busy(L"正在执行 CRC 与结构完整性校验", L"");
+            gs_verify_report vr{};
+            vr.struct_size = sizeof(vr);
+            gs_status st = gs_index_verify(engine_, &vr);
+            wchar_t vbuf[256]{};
+            if (st == GS_OK && vr.is_valid) {
+                std::swprintf(vbuf, 256, L"校验通过 · 世代 %llu · 容器 %llu / 数据集 %llu · Slot %s",
+                    static_cast<unsigned long long>(vr.generation),
+                    static_cast<unsigned long long>(vr.checked_containers),
+                    static_cast<unsigned long long>(vr.checked_datasets),
+                    vr.active_superblock_slot == 0 ? L"A" : L"B");
+            } else {
+                std::wstring err = vr.error_details[0] ? utf8_to_wide(vr.error_details) : utf8_to_wide(gs_status_to_string(st));
+                std::swprintf(vbuf, 256, L"校验异常：%s", err.c_str());
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                status_.verify_summary = vbuf;
+            }
+            refresh_dashboard_internal(true);
+            set_task_done(vbuf, !(st == GS_OK && vr.is_valid));
+            break;
+        }
+        case MaintOp::Repair: {
+            set_task_busy(L"正在离线修复索引文件", index_path_);
+            close_engine_internal();
+            std::wstring repaired = index_path_ + L".repaired";
+            std::string in_u8 = wide_to_utf8(index_path_);
+            std::string out_u8 = wide_to_utf8(repaired);
+            gs_status st = gs_index_repair(in_u8.c_str(), out_u8.c_str());
+            if (st == GS_OK) {
+                MoveFileExW(repaired.c_str(), index_path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            }
+            open_engine_internal(index_path_);
+            set_task_done(
+                st == GS_OK ? L"索引修复完成并已重新挂载"
+                            : (L"索引修复失败：" + utf8_to_wide(gs_status_to_string(st))),
+                st != GS_OK);
+            break;
+        }
+        case MaintOp::RefreshDashboard:
+            refresh_sources_internal();
+            refresh_dashboard_internal(false);
+            break;
+        case MaintOp::RefreshDiagnostics:
+            refresh_sources_internal();
+            refresh_dashboard_internal(true);
+            break;
+    }
+}
+
+void CoreHost::refresh_dashboard_internal(bool build_diagnostics) {
     if (!engine_) return;
 
     gs_engine_status es{};
@@ -221,10 +452,46 @@ void CoreHost::refresh_dashboard_internal() {
         }
     }
 
+    std::wstring diag_text;
+    if (build_diagnostics) {
+        gs_search_diagnostics sd{};
+        sd.struct_size = sizeof(sd);
+        gs_engine_get_search_diagnostics(engine_, &sd);
+        uint32_t abi = gs_get_abi_version();
+        wchar_t dbuf[1024]{};
+        std::swprintf(dbuf, 1024,
+            L"Core ABI 版本: %u.%u.%u (0x%08X)\r\n"
+            L"引擎状态: %s | 实时监听: %s\r\n"
+            L"索引路径: %s\r\n"
+            L"索引体积: GIX %s | Files %s\r\n"
+            L"已注册数据源: %u 个\r\n"
+            L"资产规模: %llu 容器 / %llu 数据集 / %llu 文件 / %llu 目录\r\n"
+            L"智能词典: v%s (%u 概念 / %u 词条)\r\n"
+            L"拼音衍生键: %u 条 | 模糊纠错: %s",
+            (abi >> 16) & 0xFF, (abi >> 8) & 0xFF, abi & 0xFF, abi,
+            es.state == 1 ? L"Ready" : L"Other",
+            es.is_watching ? L"运行中" : L"未启动",
+            index_path_.c_str(),
+            fmt_bytes_short(es.gix_file_size).c_str(),
+            fmt_bytes_short(es.files_file_size).c_str(),
+            src_cnt,
+            static_cast<unsigned long long>(ds.num_containers),
+            static_cast<unsigned long long>(ds.num_datasets),
+            static_cast<unsigned long long>(ds.num_files),
+            static_cast<unsigned long long>(ds.num_directories),
+            utf8_to_wide(sd.dictionary_version).c_str(),
+            sd.dictionary_concept_count,
+            sd.dictionary_term_count,
+            sd.pinyin_key_count,
+            sd.fuzzy_enabled ? L"启用" : L"禁用");
+        diag_text = dbuf;
+    }
+
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         status_.is_open = true;
         status_.index_path = index_path_;
+        status_.source_count = src_cnt;
         status_.source_summary = std::move(src_summary);
         if (st_es == GS_OK) {
             status_.is_ready = (es.state == 1);
@@ -233,13 +500,18 @@ void CoreHost::refresh_dashboard_internal() {
             status_.num_datasets = es.num_datasets;
             status_.num_files = es.num_files;
             status_.num_directories = es.num_directories;
+            status_.gix_file_size = es.gix_file_size;
+            status_.files_file_size = es.files_file_size;
         }
         if (st_ds == GS_OK) {
             dashboard_stats_ = ds;
         }
+        if (!diag_text.empty()) {
+            status_.diagnostics_text = std::move(diag_text);
+        }
         if (!status_.is_building) {
             if (!status_.is_ready || (ds.num_datasets == 0 && ds.num_files == 0 && src_cnt == 0)) {
-                status_.status_text = L"尚未添加索引源，点击右上角「添加源」开始秒级检索";
+                status_.status_text = L"尚未添加索引源，点击右上角「+ 添加源」或直接拖入文件夹";
             } else {
                 status_.status_text = status_.is_watching ? L"实时监听中" : L"索引就绪";
             }
@@ -272,16 +544,13 @@ void CoreHost::fetch_metadata_internal(uint32_t dataset_id) {
         std::lock_guard<std::mutex> lk(state_mutex_);
         details_snapshot_ = std::move(snap);
     }
-    if (notify_hwnd_) {
-        PostMessageW(notify_hwnd_, WM_APP_METADATA_READY, static_cast<WPARAM>(dataset_id), 0);
-    }
+    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_METADATA_READY, static_cast<WPARAM>(dataset_id), 0);
 }
 
 void CoreHost::execute_search_internal(const PendingSearch& req) {
     if (!engine_) return;
     HWND target = req.target_hwnd ? req.target_hwnd : notify_hwnd_;
 
-    // Empty query clears results cleanly without hitting native search
     if (req.query.empty()) {
         auto empty_snap = std::make_shared<ResultSnapshot>();
         results_snapshot_.store(std::shared_ptr<const ResultSnapshot>(empty_snap), std::memory_order_release);
@@ -289,20 +558,15 @@ void CoreHost::execute_search_internal(const PendingSearch& req) {
         return;
     }
 
-    if (req.seq < latest_query_seq_.load(std::memory_order_relaxed)) {
-        return; // Already superseded
-    }
-
-    if (cancel_token_) {
-        gs_cancel_token_reset(cancel_token_);
-    }
+    if (req.seq < latest_query_seq_.load(std::memory_order_relaxed)) return;
+    if (cancel_token_) gs_cancel_token_reset(cancel_token_);
 
     std::string q_u8 = wide_to_utf8(req.query);
     gs_asset_search_options opts{};
     opts.struct_size = sizeof(gs_asset_search_options);
     opts.asset_kind_mask = req.kind_mask;
     opts.limit = req.limit;
-    opts.flags = 0;
+    opts.flags = req.flags;
 
     auto t0 = std::chrono::steady_clock::now();
     gs_asset_results* res = nullptr;
@@ -339,38 +603,30 @@ void CoreHost::execute_search_internal(const PendingSearch& req) {
                 row.file_size = it.file_size;
                 row.modified_time = it.modified_time;
                 row.match_score = it.match_score;
-                if (it.display_name && it.display_name_len > 0) {
+                if (it.display_name && it.display_name_len > 0)
                     row.display_name = utf8_to_wide(std::string_view(it.display_name, it.display_name_len));
-                }
-                if (it.secondary_name && it.secondary_name_len > 0) {
+                if (it.secondary_name && it.secondary_name_len > 0)
                     row.secondary_name = utf8_to_wide(std::string_view(it.secondary_name, it.secondary_name_len));
-                }
-                if (it.full_path && it.full_path_len > 0) {
+                if (it.full_path && it.full_path_len > 0)
                     row.full_path = utf8_to_wide(std::string_view(it.full_path, it.full_path_len));
-                }
                 snap->rows.push_back(std::move(row));
             }
         }
         gs_asset_results_free(res);
     }
 
-    if (req.seq < latest_query_seq_.load(std::memory_order_relaxed)) {
-        return;
-    }
-
+    if (req.seq < latest_query_seq_.load(std::memory_order_relaxed)) return;
     results_snapshot_.store(std::shared_ptr<const ResultSnapshot>(snap), std::memory_order_release);
-    if (target) {
-        PostMessageW(target, WM_APP_RESULTS_READY, static_cast<WPARAM>(req.seq), 0);
-    }
+    if (target) PostMessageW(target, WM_APP_RESULTS_READY, static_cast<WPARAM>(req.seq), 0);
 }
 
 void CoreHost::worker_loop() {
     open_engine_internal(index_path_);
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
-        bool do_build = false;
-        std::wstring build_folder;
-        bool do_dashboard = false;
+        bool do_maint = false;
+        MaintTask mt{};
+        size_t q_rem = 0;
         bool do_metadata = false;
         uint32_t meta_id = UINT32_MAX;
         bool do_search = false;
@@ -380,21 +636,18 @@ void CoreHost::worker_loop() {
             std::unique_lock<std::mutex> lk(queue_mutex_);
             queue_cv_.wait(lk, [this]() {
                 return stop_flag_.load(std::memory_order_acquire)
-                    || has_pending_build_
-                    || pending_dashboard_refresh_
+                    || !maint_queue_.empty()
                     || has_pending_metadata_
                     || has_pending_search_;
             });
 
             if (stop_flag_.load(std::memory_order_acquire)) break;
 
-            if (has_pending_build_) {
-                do_build = true;
-                build_folder = std::move(pending_build_folder_);
-                has_pending_build_ = false;
-            } else if (pending_dashboard_refresh_) {
-                do_dashboard = true;
-                pending_dashboard_refresh_ = false;
+            if (!maint_queue_.empty()) {
+                do_maint = true;
+                mt = std::move(maint_queue_.front());
+                maint_queue_.pop_front();
+                q_rem = maint_queue_.size();
             } else if (has_pending_metadata_) {
                 do_metadata = true;
                 meta_id = pending_metadata_id_;
@@ -406,10 +659,12 @@ void CoreHost::worker_loop() {
             }
         }
 
-        if (do_build) {
-            run_build_internal(build_folder);
-        } else if (do_dashboard) {
-            refresh_dashboard_internal();
+        if (do_maint) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                task_state_.queued_count = q_rem;
+            }
+            execute_maint_internal(mt);
         } else if (do_metadata) {
             fetch_metadata_internal(meta_id);
         } else if (do_search) {

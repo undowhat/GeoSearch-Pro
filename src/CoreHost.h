@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,17 +20,7 @@ inline constexpr UINT WM_APP_DASHBOARD_READY = WM_APP + 102;
 inline constexpr UINT WM_APP_STATUS_READY    = WM_APP + 103;
 inline constexpr UINT WM_APP_METADATA_READY  = WM_APP + 104;
 inline constexpr UINT WM_APP_TRAY_ICON       = WM_APP + 105;
-
-struct DatasetDetailsSnapshot {
-    uint32_t dataset_id{UINT32_MAX};
-    bool loaded{false};
-    gs_geometry_type geometry_type{GS_GEOM_UNKNOWN};
-    uint64_t feature_count{0};
-    uint64_t created_time{0};
-    uint64_t modified_time{0};
-    uint64_t file_size_bytes{0};
-    std::wstring spatial_ref;
-};
+inline constexpr UINT WM_APP_TASK_UPDATE     = WM_APP + 106;
 
 struct UiAssetRow {
     gs_asset_kind kind{GS_ASSET_FILE};
@@ -55,6 +46,39 @@ struct ResultSnapshot {
     std::vector<UiAssetRow> rows;
 };
 
+struct DatasetDetailsSnapshot {
+    uint32_t dataset_id{UINT32_MAX};
+    bool loaded{false};
+    gs_geometry_type geometry_type{GS_GEOM_UNKNOWN};
+    uint64_t feature_count{0};
+    uint64_t created_time{0};
+    uint64_t modified_time{0};
+    uint64_t file_size_bytes{0};
+    std::wstring spatial_ref;
+};
+
+struct SourceEntryUi {
+    std::wstring path;
+    std::wstring display_name;
+    bool is_online{false};
+    bool is_directory{true};
+    bool is_busy{false};
+};
+
+struct IndexTaskState {
+    bool is_busy{false};
+    size_t queued_count{0};
+    std::wstring phase_text;
+    std::wstring target_path;
+    uint64_t start_tick_ms{0};
+
+    // Completion toast
+    bool has_toast{false};
+    bool toast_is_error{false};
+    std::wstring toast_text;
+    uint64_t toast_tick_ms{0};
+};
+
 struct EngineUiStatus {
     bool is_open{false};
     bool is_ready{false};
@@ -64,9 +88,14 @@ struct EngineUiStatus {
     uint64_t num_datasets{0};
     uint64_t num_files{0};
     uint64_t num_directories{0};
+    uint64_t gix_file_size{0};
+    uint64_t files_file_size{0};
+    uint32_t source_count{0};
     std::wstring index_path;
     std::wstring source_summary;
     std::wstring status_text;
+    std::wstring verify_summary;
+    std::wstring diagnostics_text;
 };
 
 // Pure C ABI consumer running all Core calls strictly off the UI thread.
@@ -82,19 +111,21 @@ public:
     void stop();
 
     // Non-blocking UI thread APIs
-    void submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit = 500, HWND target_hwnd = nullptr);
-    void request_build_source(std::wstring folder_path);
+    void submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit = 500, uint32_t flags = 0, HWND target_hwnd = nullptr);
+    void request_add_source(std::wstring path);
+    void request_remove_source(std::wstring path);
+    void request_update_index();
+    void request_compact_index();
+    void request_verify_index();
+    void request_repair_index();
     void request_refresh_dashboard();
+    void request_refresh_diagnostics();
     void request_dataset_metadata(uint32_t dataset_id);
+    void dismiss_toast();
 
-    // Zero-lock snapshot reads for Direct2D OnPaint
+    // Zero-lock / fast snapshot reads for Direct2D OnPaint
     std::shared_ptr<const ResultSnapshot> get_results() const noexcept {
         return results_snapshot_.load(std::memory_order_acquire);
-    }
-
-    DatasetDetailsSnapshot get_dataset_details() const {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        return details_snapshot_;
     }
 
     gs_dashboard_stats get_dashboard_stats() const noexcept {
@@ -102,32 +133,66 @@ public:
         return dashboard_stats_;
     }
 
+    DatasetDetailsSnapshot get_dataset_details() const {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return details_snapshot_;
+    }
+
     EngineUiStatus get_status() const {
         std::lock_guard<std::mutex> lk(state_mutex_);
         return status_;
+    }
+
+    std::vector<SourceEntryUi> get_sources() const {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return sources_;
+    }
+
+    IndexTaskState get_task_state() const {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return task_state_;
     }
 
     static std::string wide_to_utf8(std::wstring_view w);
     static std::wstring utf8_to_wide(std::string_view s);
 
 private:
-    enum class TaskKind { None, Search, BuildSource, RefreshDashboard };
+    enum class MaintOp {
+        AddSource,
+        RemoveSource,
+        Update,
+        Compact,
+        Verify,
+        Repair,
+        RefreshDashboard,
+        RefreshDiagnostics
+    };
+
+    struct MaintTask {
+        MaintOp op{MaintOp::Update};
+        std::wstring path;
+    };
 
     struct PendingSearch {
         uint64_t seq{0};
         std::wstring query;
         uint32_t kind_mask{GS_ASSET_KIND_MASK_ALL};
         uint32_t limit{500};
+        uint32_t flags{0};
         HWND target_hwnd{nullptr};
     };
 
     void worker_loop();
+    void enqueue_maint(MaintTask task);
     void open_engine_internal(const std::wstring& index_path);
     void close_engine_internal();
-    void run_build_internal(const std::wstring& folder_path);
-    void refresh_dashboard_internal();
+    void execute_maint_internal(const MaintTask& task);
+    void refresh_dashboard_internal(bool build_diagnostics);
+    void refresh_sources_internal(const std::wstring& busy_path = L"");
     void fetch_metadata_internal(uint32_t dataset_id);
     void execute_search_internal(const PendingSearch& req);
+    void set_task_busy(const std::wstring& phase, const std::wstring& target);
+    void set_task_done(const std::wstring& toast, bool is_error);
 
     HWND notify_hwnd_{nullptr};
     std::wstring index_path_;
@@ -143,18 +208,17 @@ private:
     EngineUiStatus status_{};
     gs_dashboard_stats dashboard_stats_{};
     DatasetDetailsSnapshot details_snapshot_{};
+    std::vector<SourceEntryUi> sources_;
+    IndexTaskState task_state_{};
     std::atomic<std::shared_ptr<const ResultSnapshot>> results_snapshot_;
 
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     bool has_pending_search_{false};
     PendingSearch pending_search_{};
-    bool has_pending_build_{false};
-    std::wstring pending_build_folder_;
-    bool pending_dashboard_refresh_{false};
+    std::deque<MaintTask> maint_queue_;
     bool has_pending_metadata_{false};
     uint32_t pending_metadata_id_{UINT32_MAX};
-
     std::thread worker_;
 };
 
