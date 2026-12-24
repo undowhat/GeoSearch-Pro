@@ -66,7 +66,7 @@ void CoreHost::stop() {
     }
 }
 
-void CoreHost::submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit) {
+void CoreHost::submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit, HWND target_hwnd) {
     const uint64_t seq = latest_query_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
     // Immediately cancel any in-flight native query (< 1 ms abort!)
     if (cancel_token_) {
@@ -74,8 +74,17 @@ void CoreHost::submit_search(std::wstring query, uint32_t kind_mask, uint32_t li
     }
     {
         std::lock_guard<std::mutex> lk(queue_mutex_);
-        pending_search_ = PendingSearch{seq, std::move(query), kind_mask, limit};
+        pending_search_ = PendingSearch{seq, std::move(query), kind_mask, limit, target_hwnd ? target_hwnd : notify_hwnd_};
         has_pending_search_ = true;
+    }
+    queue_cv_.notify_one();
+}
+
+void CoreHost::request_dataset_metadata(uint32_t dataset_id) {
+    {
+        std::lock_guard<std::mutex> lk(queue_mutex_);
+        pending_metadata_id_ = dataset_id;
+        has_pending_metadata_ = true;
     }
     queue_cv_.notify_one();
 }
@@ -127,7 +136,7 @@ void CoreHost::open_engine_internal(const std::wstring& index_path) {
         return;
     }
 
-    gs_asset_search_context_create(engine_, 1000, &search_ctx_);
+    gs_asset_search_context_create(engine_, 500, &search_ctx_);
     refresh_dashboard_internal();
 
     // Start background watcher if index already has sources
@@ -242,14 +251,41 @@ void CoreHost::refresh_dashboard_internal() {
     }
 }
 
+void CoreHost::fetch_metadata_internal(uint32_t dataset_id) {
+    if (!engine_ || dataset_id == UINT32_MAX) return;
+    gs_dataset_metadata meta{};
+    meta.struct_size = sizeof(gs_dataset_metadata);
+    DatasetDetailsSnapshot snap{};
+    snap.dataset_id = dataset_id;
+    if (gs_engine_get_dataset_metadata(engine_, dataset_id, &meta) == GS_OK) {
+        snap.loaded = true;
+        snap.geometry_type = meta.geometry_type;
+        snap.feature_count = meta.feature_count;
+        snap.created_time = meta.created_time;
+        snap.modified_time = meta.modified_time;
+        snap.file_size_bytes = meta.file_size_bytes;
+        if (meta.spatial_ref && meta.spatial_ref_len > 0) {
+            snap.spatial_ref = utf8_to_wide(std::string_view(meta.spatial_ref, meta.spatial_ref_len));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        details_snapshot_ = std::move(snap);
+    }
+    if (notify_hwnd_) {
+        PostMessageW(notify_hwnd_, WM_APP_METADATA_READY, static_cast<WPARAM>(dataset_id), 0);
+    }
+}
+
 void CoreHost::execute_search_internal(const PendingSearch& req) {
     if (!engine_) return;
+    HWND target = req.target_hwnd ? req.target_hwnd : notify_hwnd_;
 
     // Empty query clears results cleanly without hitting native search
     if (req.query.empty()) {
         auto empty_snap = std::make_shared<ResultSnapshot>();
         results_snapshot_.store(std::shared_ptr<const ResultSnapshot>(empty_snap), std::memory_order_release);
-        if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_RESULTS_READY, static_cast<WPARAM>(req.seq), 0);
+        if (target) PostMessageW(target, WM_APP_RESULTS_READY, static_cast<WPARAM>(req.seq), 0);
         return;
     }
 
@@ -323,8 +359,8 @@ void CoreHost::execute_search_internal(const PendingSearch& req) {
     }
 
     results_snapshot_.store(std::shared_ptr<const ResultSnapshot>(snap), std::memory_order_release);
-    if (notify_hwnd_) {
-        PostMessageW(notify_hwnd_, WM_APP_RESULTS_READY, static_cast<WPARAM>(req.seq), 0);
+    if (target) {
+        PostMessageW(target, WM_APP_RESULTS_READY, static_cast<WPARAM>(req.seq), 0);
     }
 }
 
@@ -335,6 +371,8 @@ void CoreHost::worker_loop() {
         bool do_build = false;
         std::wstring build_folder;
         bool do_dashboard = false;
+        bool do_metadata = false;
+        uint32_t meta_id = UINT32_MAX;
         bool do_search = false;
         PendingSearch search_req{};
 
@@ -344,6 +382,7 @@ void CoreHost::worker_loop() {
                 return stop_flag_.load(std::memory_order_acquire)
                     || has_pending_build_
                     || pending_dashboard_refresh_
+                    || has_pending_metadata_
                     || has_pending_search_;
             });
 
@@ -356,6 +395,10 @@ void CoreHost::worker_loop() {
             } else if (pending_dashboard_refresh_) {
                 do_dashboard = true;
                 pending_dashboard_refresh_ = false;
+            } else if (has_pending_metadata_) {
+                do_metadata = true;
+                meta_id = pending_metadata_id_;
+                has_pending_metadata_ = false;
             } else if (has_pending_search_) {
                 do_search = true;
                 search_req = std::move(pending_search_);
@@ -367,6 +410,8 @@ void CoreHost::worker_loop() {
             run_build_internal(build_folder);
         } else if (do_dashboard) {
             refresh_dashboard_internal();
+        } else if (do_metadata) {
+            fetch_metadata_internal(meta_id);
         } else if (do_search) {
             execute_search_internal(search_req);
         }

@@ -17,6 +17,10 @@ add_executable(GeoSearchNative WIN32
     src/ThemeTokens.h
     src/CoreHost.h
     src/CoreHost.cpp
+    src/FluentPopupMenu.h
+    src/FluentPopupMenu.cpp
+    src/QuickHudWindow.h
+    src/QuickHudWindow.cpp
     src/MainWindow.h
     src/MainWindow.cpp
     src/app.manifest

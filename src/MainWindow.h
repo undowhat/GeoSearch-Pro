@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "CoreHost.h"
+#include "FluentPopupMenu.h"
+#include "QuickHudWindow.h"
 #include "ThemeTokens.h"
 
 namespace gsnative {
@@ -28,14 +30,17 @@ private:
         int id{0};
     };
 
-    enum ChipId : int {
+    enum ButtonId : int {
         kChipAll = 0,
         kChipDatasets,
         kChipContainers,
         kChipFiles,
         kBtnAddSource = 10,
         kBtnThemeToggle = 11,
-        kBtnClearSearch = 12
+        kBtnClearSearch = 12,
+        kBtnDrawerClose = 20,
+        kBtnDrawerOpen = 21,
+        kBtnDrawerCopy = 22
     };
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -48,21 +53,31 @@ private:
     void apply_dwm_theme();
     void layout_child_controls();
     void update_dpi(UINT dpi);
+    void setup_tray_icon();
+    void remove_tray_icon();
+    void show_tray_menu();
+    void show_result_context_menu(POINT screen_pt);
+    void show_main_window();
 
     void render();
     void draw_header(float w);
     void draw_chips(float w);
     void draw_dashboard(float w, float top, float bottom);
     void draw_results_table(float w, float top, float bottom);
+    void draw_details_drawer(float w, float top, float bottom);
     void draw_status_bar(float w, float h);
     void draw_asset_icon(const UiAssetRow& row, float cx, float cy, float size);
+    void draw_highlighted_text(const std::wstring& text, const std::wstring& query, IDWriteTextFormat* fmt, const D2D1_RECT_F& rect);
     void draw_rounded_button(const D2D1_RECT_F& r, const wchar_t* label, bool active, bool hovered, IDWriteTextFormat* fmt);
 
     void on_search_text_changed();
     void on_mouse_move(float x, float y);
     void on_mouse_down(float x, float y, bool is_double_click);
+    void on_right_click(float x, float y, POINT screen_pt);
     void on_mouse_wheel(short delta);
+    void select_row(int idx);
     void open_selected_item(bool locate_only);
+    void copy_to_clipboard(const std::wstring& text);
     void prompt_add_source_folder();
 
     uint32_t current_kind_mask() const noexcept;
@@ -73,6 +88,8 @@ private:
     HWND search_edit_{nullptr};
     HFONT edit_font_{nullptr};
     HBRUSH edit_bg_brush_{nullptr};
+    bool tray_added_{false};
+    bool exiting_{false};
 
     UINT dpi_{96};
     float dpi_scale_{1.0f};
@@ -92,6 +109,8 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_center_;
 
     std::unique_ptr<CoreHost> core_;
+    FluentPopupMenu popup_menu_;
+    QuickHudWindow quick_hud_;
 
     // UI state
     std::wstring current_query_;
@@ -99,10 +118,12 @@ private:
     int hovered_btn_{-1};
     int hovered_row_{-1};
     int selected_row_{-1};
+    bool drawer_open_{false};
     float scroll_y_{0.0f};
     float max_scroll_y_{0.0f};
     float last_table_top_{124.0f};
     float last_table_bottom_{600.0f};
+    float last_table_right_{1000.0f};
 
     D2D1_RECT_F search_pill_rect_{};
     std::vector<HitRect> hit_rects_;

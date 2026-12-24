@@ -17,6 +17,19 @@ namespace gsnative {
 inline constexpr UINT WM_APP_RESULTS_READY   = WM_APP + 101;
 inline constexpr UINT WM_APP_DASHBOARD_READY = WM_APP + 102;
 inline constexpr UINT WM_APP_STATUS_READY    = WM_APP + 103;
+inline constexpr UINT WM_APP_METADATA_READY  = WM_APP + 104;
+inline constexpr UINT WM_APP_TRAY_ICON       = WM_APP + 105;
+
+struct DatasetDetailsSnapshot {
+    uint32_t dataset_id{UINT32_MAX};
+    bool loaded{false};
+    gs_geometry_type geometry_type{GS_GEOM_UNKNOWN};
+    uint64_t feature_count{0};
+    uint64_t created_time{0};
+    uint64_t modified_time{0};
+    uint64_t file_size_bytes{0};
+    std::wstring spatial_ref;
+};
 
 struct UiAssetRow {
     gs_asset_kind kind{GS_ASSET_FILE};
@@ -69,13 +82,19 @@ public:
     void stop();
 
     // Non-blocking UI thread APIs
-    void submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit = 500);
+    void submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit = 500, HWND target_hwnd = nullptr);
     void request_build_source(std::wstring folder_path);
     void request_refresh_dashboard();
+    void request_dataset_metadata(uint32_t dataset_id);
 
     // Zero-lock snapshot reads for Direct2D OnPaint
     std::shared_ptr<const ResultSnapshot> get_results() const noexcept {
         return results_snapshot_.load(std::memory_order_acquire);
+    }
+
+    DatasetDetailsSnapshot get_dataset_details() const {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        return details_snapshot_;
     }
 
     gs_dashboard_stats get_dashboard_stats() const noexcept {
@@ -99,6 +118,7 @@ private:
         std::wstring query;
         uint32_t kind_mask{GS_ASSET_KIND_MASK_ALL};
         uint32_t limit{500};
+        HWND target_hwnd{nullptr};
     };
 
     void worker_loop();
@@ -106,6 +126,7 @@ private:
     void close_engine_internal();
     void run_build_internal(const std::wstring& folder_path);
     void refresh_dashboard_internal();
+    void fetch_metadata_internal(uint32_t dataset_id);
     void execute_search_internal(const PendingSearch& req);
 
     HWND notify_hwnd_{nullptr};
@@ -121,6 +142,7 @@ private:
     mutable std::mutex state_mutex_;
     EngineUiStatus status_{};
     gs_dashboard_stats dashboard_stats_{};
+    DatasetDetailsSnapshot details_snapshot_{};
     std::atomic<std::shared_ptr<const ResultSnapshot>> results_snapshot_;
 
     std::mutex queue_mutex_;
@@ -130,6 +152,8 @@ private:
     bool has_pending_build_{false};
     std::wstring pending_build_folder_;
     bool pending_dashboard_refresh_{false};
+    bool has_pending_metadata_{false};
+    uint32_t pending_metadata_id_{UINT32_MAX};
 
     std::thread worker_;
 };
