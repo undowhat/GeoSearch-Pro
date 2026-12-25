@@ -102,6 +102,11 @@ struct SourceEntryUi {
 
 struct IndexTaskState {
     bool is_busy{false};
+    bool can_cancel{false};
+    uint32_t progress_phase{0}; // gs_progress_phase (0=indeterminate, 1=scan, 2=parse, 3=write, 4=done)
+    uint64_t items_done{0};
+    uint64_t items_total{0};
+    std::wstring current_item;
     size_t queued_count{0};
     std::wstring phase_text;
     std::wstring target_path;
@@ -158,6 +163,7 @@ public:
     void request_dataset_metadata(uint32_t dataset_id);
     void request_browse_containers();
     void request_browse_datasets(GeomFilter geom);
+    void request_cancel_build();
     void dismiss_toast();
 
     // Zero-lock / fast snapshot reads for Direct2D OnPaint
@@ -237,8 +243,9 @@ private:
     void browse_containers_internal();
     void browse_datasets_internal(GeomFilter geom);
     void execute_search_internal(const PendingSearch& req);
-    void set_task_busy(const std::wstring& phase, const std::wstring& target);
+    void set_task_busy(const std::wstring& phase, const std::wstring& target, bool can_cancel = false);
     void set_task_done(const std::wstring& toast, bool is_error);
+    void on_build_progress(uint32_t phase, uint64_t done, uint64_t total, const char* current_path);
 
     HWND notify_hwnd_{nullptr};
     std::wstring index_path_;
@@ -246,6 +253,8 @@ private:
     gs_engine* engine_{nullptr};
     gs_asset_search_context* search_ctx_{nullptr};
     gs_cancel_token* cancel_token_{nullptr};
+    gs_cancel_token* build_cancel_token_{nullptr};
+    uint64_t last_progress_notify_ms_{0};
 
     std::atomic<uint64_t> latest_query_seq_{0};
     std::atomic<bool> stop_flag_{false};

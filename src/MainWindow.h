@@ -66,6 +66,7 @@ private:
         kBtnDrawerClose = 20,
         kBtnDrawerOpen = 21,
         kBtnDrawerCopy = 22,
+        kBtnBannerCancel = 23,
 
         // Geometry sub-filter pills
         kGeomBase = 40, // payload = GeomFilter (0..4)

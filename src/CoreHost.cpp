@@ -94,9 +94,44 @@ void CoreHost::stop() {
     if (cancel_token_) {
         gs_cancel_token_cancel(cancel_token_);
     }
+    if (build_cancel_token_) {
+        gs_cancel_token_cancel(build_cancel_token_);
+    }
     queue_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
+    }
+}
+
+void CoreHost::request_cancel_build() {
+    if (build_cancel_token_) {
+        gs_cancel_token_cancel(build_cancel_token_);
+    }
+}
+
+void CoreHost::on_build_progress(uint32_t phase, uint64_t done, uint64_t total, const char* current_path) {
+    uint64_t now = GetTickCount64();
+    bool is_edge = (phase == GS_PROGRESS_WRITING || phase == GS_PROGRESS_DONE || done == 0 || (total > 0 && done >= total));
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        task_state_.progress_phase = phase;
+        task_state_.items_done = done;
+        task_state_.items_total = total;
+        if (phase == GS_PROGRESS_SCANNING) {
+            task_state_.phase_text = L"正在扫描目录与 GIS 容器";
+        } else if (phase == GS_PROGRESS_PARSING) {
+            task_state_.phase_text = L"正在并行解析空间元数据";
+        } else if (phase == GS_PROGRESS_WRITING) {
+            task_state_.phase_text = L"正在写入索引快照";
+            task_state_.can_cancel = false;
+        }
+        if (current_path && current_path[0] != '\0') {
+            task_state_.current_item = utf8_to_wide(current_path);
+        }
+    }
+    if (notify_hwnd_ && (is_edge || now - last_progress_notify_ms_ >= 40)) {
+        last_progress_notify_ms_ = now;
+        PostMessageW(notify_hwnd_, WM_APP_TASK_UPDATE, 1, 0);
     }
 }
 
@@ -164,10 +199,15 @@ void CoreHost::request_dataset_metadata(uint32_t dataset_id) {
     queue_cv_.notify_one();
 }
 
-void CoreHost::set_task_busy(const std::wstring& phase, const std::wstring& target) {
+void CoreHost::set_task_busy(const std::wstring& phase, const std::wstring& target, bool can_cancel) {
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         task_state_.is_busy = true;
+        task_state_.can_cancel = can_cancel;
+        task_state_.progress_phase = 0;
+        task_state_.items_done = 0;
+        task_state_.items_total = 0;
+        task_state_.current_item.clear();
         task_state_.phase_text = phase;
         task_state_.target_path = target;
         task_state_.start_tick_ms = GetTickCount64();
@@ -181,6 +221,11 @@ void CoreHost::set_task_done(const std::wstring& toast, bool is_error) {
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         task_state_.is_busy = false;
+        task_state_.can_cancel = false;
+        task_state_.progress_phase = 0;
+        task_state_.items_done = 0;
+        task_state_.items_total = 0;
+        task_state_.current_item.clear();
         task_state_.phase_text.clear();
         task_state_.target_path.clear();
         task_state_.has_toast = !toast.empty();
@@ -202,6 +247,9 @@ void CoreHost::open_engine_internal(const std::wstring& index_path) {
 
     if (gs_cancel_token_create(&cancel_token_) != GS_OK) {
         cancel_token_ = nullptr;
+    }
+    if (gs_cancel_token_create(&build_cancel_token_) != GS_OK) {
+        build_cancel_token_ = nullptr;
     }
 
     std::string path_u8 = wide_to_utf8(index_path);
@@ -238,6 +286,7 @@ void CoreHost::close_engine_internal() {
     if (search_ctx_) { gs_asset_search_context_free(search_ctx_); search_ctx_ = nullptr; }
     if (engine_) { gs_engine_close(engine_); engine_ = nullptr; }
     if (cancel_token_) { gs_cancel_token_free(cancel_token_); cancel_token_ = nullptr; }
+    if (build_cancel_token_) { gs_cancel_token_free(build_cancel_token_); build_cancel_token_ = nullptr; }
 }
 
 void CoreHost::refresh_sources_internal(const std::wstring& busy_path) {
@@ -288,7 +337,7 @@ void CoreHost::execute_maint_internal(const MaintTask& task) {
                 return;
             }
 
-            set_task_busy(L"正在扫描并解析地理资产与文件", task.path);
+            set_task_busy(L"正在扫描并解析地理资产与文件", task.path, true);
             std::string p_u8 = wide_to_utf8(task.path);
             uint32_t prev_src_cnt = gs_source_count(engine_);
             gs_status st_add = gs_source_add(engine_, p_u8.c_str());
@@ -300,18 +349,27 @@ void CoreHost::execute_maint_internal(const MaintTask& task) {
 
             gs_status st = GS_OK;
             if (prev_src_cnt == 0 || (before.num_datasets == 0 && before.num_files == 0 && before.num_containers == 0)) {
+                if (build_cancel_token_) gs_cancel_token_reset(build_cancel_token_);
                 gs_build_options bo{};
                 bo.struct_size = sizeof(bo);
                 bo.abi_version = GS_ABI_VERSION;
                 bo.target_path = p_u8.c_str();
                 bo.use_mft_enum = GS_TRUE;
                 bo.extract_aliases = GS_TRUE;
-                st = gs_index_build(engine_, &bo);
+                auto prog_cb = [](uint32_t phase, uint64_t done, uint64_t total, const char* path, void* ud) {
+                    static_cast<CoreHost*>(ud)->on_build_progress(phase, done, total, path);
+                };
+                st = gs_index_build_v2(engine_, &bo, prog_cb, this, build_cancel_token_);
             } else {
                 st = gs_index_update(engine_);
             }
 
-            if (st == GS_OK) {
+            if (st == GS_CANCELLED) {
+                gs_source_remove(engine_, p_u8.c_str());
+                refresh_sources_internal();
+                refresh_dashboard_internal(true);
+                set_task_done(L"已取消索引构建（原有索引已安全保留）", false);
+            } else if (st == GS_OK) {
                 gs_watch_start(engine_);
                 refresh_sources_internal();
                 refresh_dashboard_internal(true);

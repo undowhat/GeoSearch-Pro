@@ -947,6 +947,11 @@ void MainWindow::on_mouse_down(float x, float y, bool is_double_click) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
+        if (hr.id == kBtnBannerCancel && core_) {
+            core_->request_cancel_build();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
         if (hr.id == kBtnAddSource || hr.id == kBtnHeroAddSource || hr.id == kBtnSrcAddFolder) {
             prompt_add_source_folder();
             return;
@@ -1475,23 +1480,40 @@ float MainWindow::draw_progress_banner(float left_x, float width, float top) {
         rt_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
 
         std::wstring line = ts.phase_text;
-        if (!ts.target_path.empty()) line += L" · " + ts.target_path;
+        if (ts.items_total > 0) {
+            uint64_t pct = std::min<uint64_t>(100, (ts.items_done * 100) / ts.items_total);
+            line += L" · " + std::to_wstring(pct) + L"% (" + format_count(ts.items_done) + L" / " + format_count(ts.items_total) + L")";
+        } else if (ts.items_done > 0) {
+            line += L" · 已扫描 " + format_count(ts.items_done) + L" 项";
+        }
+        if (!ts.current_item.empty()) {
+            line += L" · " + ts.current_item;
+        } else if (!ts.target_path.empty()) {
+            line += L" · " + ts.target_path;
+        }
         if (ts.queued_count > 0) line += L"  (队列 +" + std::to_wstring(ts.queued_count) + L")";
 
         uint64_t elapsed_ms = GetTickCount64() >= ts.start_tick_ms ? (GetTickCount64() - ts.start_tick_ms) : 0;
         std::wstring clk = L"已用时 " + format_elapsed_clock(elapsed_ms);
 
+        float right_reserve = ts.can_cancel ? 186.0f : 120.0f;
         brush_->SetColor(theme_.text);
         rt_->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), fmt_body_bold_.Get(),
-            D2D1::RectF(br.left + 14.0f, br.top + 4.0f, br.right - 120.0f, br.top + 28.0f), brush_.Get());
+            D2D1::RectF(br.left + 14.0f, br.top + 4.0f, br.right - right_reserve, br.top + 28.0f), brush_.Get());
 
         brush_->SetColor(theme_.accent);
         fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         rt_->DrawTextW(clk.c_str(), static_cast<UINT32>(clk.size()), fmt_small_.Get(),
-            D2D1::RectF(br.right - 130.0f, br.top + 4.0f, br.right - 14.0f, br.top + 28.0f), brush_.Get());
+            D2D1::RectF(br.right - right_reserve, br.top + 4.0f, br.right - (ts.can_cancel ? 74.0f : 14.0f), br.top + 28.0f), brush_.Get());
         fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
-        // Animated Fluent indeterminate sliding progress bar
+        if (ts.can_cancel) {
+            D2D1_RECT_F cancel_r = D2D1::RectF(br.right - 64.0f, br.top + 6.0f, br.right - 14.0f, br.top + 29.0f);
+            hit_rects_.push_back({cancel_r, kBtnBannerCancel, 0});
+            draw_rounded_button(cancel_r, L"取消", false, hovered_btn_ == kBtnBannerCancel, fmt_center_.Get());
+        }
+
+        // Smooth determinate bar when items_total > 0, else Fluent indeterminate sliding bar
         float track_l = br.left + 14.0f;
         float track_r = br.right - 14.0f;
         float track_w = std::max(20.0f, track_r - track_l);
@@ -1499,13 +1521,21 @@ float MainWindow::draw_progress_banner(float left_x, float width, float top) {
         brush_->SetColor(theme_.card_border);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track_l, track_y, track_r, track_y + 4.0f), 2.0f, 2.0f), brush_.Get());
 
-        float seg_w = track_w * 0.24f;
-        float pos = track_l - seg_w + (track_w + seg_w) * anim_phase_;
-        float sl = std::max(track_l, pos);
-        float sr = std::min(track_r, pos + seg_w);
-        if (sr > sl) {
-            brush_->SetColor(theme_.accent);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(sl, track_y, sr, track_y + 4.0f), 2.0f, 2.0f), brush_.Get());
+        if (ts.items_total > 0) {
+            float ratio = std::clamp(static_cast<float>(ts.items_done) / static_cast<float>(ts.items_total), 0.0f, 1.0f);
+            if (ratio > 0.0f) {
+                brush_->SetColor(theme_.accent);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track_l, track_y, track_l + std::max(6.0f, track_w * ratio), track_y + 4.0f), 2.0f, 2.0f), brush_.Get());
+            }
+        } else {
+            float seg_w = track_w * 0.24f;
+            float pos = track_l - seg_w + (track_w + seg_w) * anim_phase_;
+            float sl = std::max(track_l, pos);
+            float sr = std::min(track_r, pos + seg_w);
+            if (sr > sl) {
+                brush_->SetColor(theme_.accent);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(sl, track_y, sr, track_y + 4.0f), 2.0f, 2.0f), brush_.Get());
+            }
         }
     } else if (ts.has_toast) {
         D2D1_COLOR_F bg = ts.toast_is_error ? ThemeTokens::rgba(0xDC2626, theme_.is_dark ? 0.22f : 0.10f)
@@ -2289,7 +2319,7 @@ void MainWindow::draw_status_bar(float w, float h) {
         D2D1::RectF(kPadX, top, std::max(kPadX + 100.0f, w - right_w - kPadX), h), brush_.Get());
 
     wchar_t right_buf[128]{};
-    std::swprintf(right_buf, 128, L"SDK 0.7.0  ·  %u 源 / %s 数据集 / %s 文件",
+    std::swprintf(right_buf, 128, L"SDK 0.8.0  ·  %u 源 / %s 数据集 / %s 文件",
         st.source_count,
         format_count(st.num_datasets).c_str(),
         format_count(st.num_files).c_str());
