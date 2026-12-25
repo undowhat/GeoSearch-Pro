@@ -354,7 +354,7 @@ void CoreHost::execute_maint_internal(const MaintTask& task) {
                 bo.struct_size = sizeof(bo);
                 bo.abi_version = GS_ABI_VERSION;
                 bo.target_path = p_u8.c_str();
-                bo.use_mft_enum = GS_TRUE;
+                bo.use_mft_enum = GS_FALSE; // Always use discover_unified so both GIS containers & files index with live progress
                 bo.extract_aliases = GS_TRUE;
                 auto prog_cb = [](uint32_t phase, uint64_t done, uint64_t total, const char* path, void* ud) {
                     static_cast<CoreHost*>(ud)->on_build_progress(phase, done, total, path);

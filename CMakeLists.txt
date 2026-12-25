@@ -5,9 +5,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Strictly consume the formally sealed Geo Search SDK 0.8.0 (zero Core source dependencies)
-set(GEOSEARCH_SDK_DIR "E:/Geo/Geo Search SDK/0.8.0" CACHE PATH "Path to sealed Geo Search SDK")
-find_package(GeoSearch 0.8.0 EXACT CONFIG REQUIRED
+# Strictly consume the formally sealed Geo Search SDK 0.8.1 (zero Core source dependencies)
+set(GEOSEARCH_SDK_DIR "E:/Geo/Geo Search SDK/0.8.1" CACHE PATH "Path to sealed Geo Search SDK")
+find_package(GeoSearch 0.8.1 EXACT CONFIG REQUIRED
     PATHS "${GEOSEARCH_SDK_DIR}/lib/cmake/GeoSearch"
     NO_DEFAULT_PATH
 )
@@ -61,5 +61,5 @@ add_custom_command(TARGET GeoSearchNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${GEOSEARCH_SDK_DIR}/bin/geosearch.dll"
         "$<TARGET_FILE_DIR:GeoSearchNative>/geosearch.dll"
-    COMMENT "Deploying sealed geosearch.dll (0.8.0) side-by-side"
+    COMMENT "Deploying sealed geosearch.dll (0.8.1) side-by-side"
 )

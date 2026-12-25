@@ -285,7 +285,7 @@ bool MainWindow::create(HINSTANCE hinstance, int ncmdshow, const std::wstring& i
         0,
         kWndClass,
         L"Geo Search",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         win_x, win_y, win_w, win_h,
         nullptr, nullptr, hinstance, this);
     if (!hwnd_) return false;
@@ -2319,7 +2319,7 @@ void MainWindow::draw_status_bar(float w, float h) {
         D2D1::RectF(kPadX, top, std::max(kPadX + 100.0f, w - right_w - kPadX), h), brush_.Get());
 
     wchar_t right_buf[128]{};
-    std::swprintf(right_buf, 128, L"SDK 0.8.0  ·  %u 源 / %s 数据集 / %s 文件",
+    std::swprintf(right_buf, 128, L"SDK 0.8.1  ·  %u 源 / %s 数据集 / %s 文件",
         st.source_count,
         format_count(st.num_datasets).c_str(),
         format_count(st.num_files).c_str());

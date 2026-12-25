@@ -3,8 +3,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $buildDir = Join-Path $root "build"
 $distDir = Join-Path $root "dist"
-$portableDir = Join-Path $distDir "GeoSearchNative_v0.8.0_x64_portable"
-$zipPath = Join-Path $distDir "GeoSearchNative_v0.8.0_x64_portable.zip"
+$portableDir = Join-Path $distDir "GeoSearchNative_v0.8.1_x64_portable"
+$zipPath = Join-Path $distDir "GeoSearchNative_v0.8.1_x64_portable.zip"
 $issPath = Join-Path $root "installer\GeoSearchNative_Setup.iss"
 $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 

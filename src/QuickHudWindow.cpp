@@ -87,7 +87,7 @@ bool QuickHudWindow::create(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kHudClass,
         L"Geo Search Quick",
-        WS_POPUP,
+        WS_POPUP | WS_CLIPCHILDREN,
         x, y, pw, ph,
         nullptr,
         nullptr,
