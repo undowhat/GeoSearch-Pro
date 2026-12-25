@@ -25,7 +25,7 @@ struct AppSettings {
     bool startup_with_windows{false};
     HotkeyMode hotkey_mode{HotkeyMode::CtrlShiftF};
 
-    int default_chip{0}; // 0=All, 1=Datasets, 2=Containers, 3=Files
+    int default_chip{0}; // 0=All, 1=Datasets, 2=Containers, 3=GisFiles, 4=Docs, 5=ScriptsOther
     uint32_t result_limit{500};
     bool smart_search{true};
     bool dict_expansion{true};

@@ -50,16 +50,38 @@ private:
         kChipAll = 0,
         kChipDatasets,
         kChipContainers,
-        kChipFiles,
+        kChipGisFiles,
+        kChipDocs,
+        kChipOther,
         kBtnAddSource = 10,
         kBtnSettings = 11,
         kBtnClearSearch = 12,
         kBtnHeroAddSource = 13,
         kBtnBannerDismiss = 14,
         kBtnBrandHome = 15,
+        kBtnSortMenu = 16,
+        kBtnSuggestion = 17,
+        kBtnBrowseBack = 18,
+        kBtnClearHistory = 19,
         kBtnDrawerClose = 20,
         kBtnDrawerOpen = 21,
         kBtnDrawerCopy = 22,
+
+        // Geometry sub-filter pills
+        kGeomBase = 40, // payload = GeomFilter (0..4)
+
+        // Dashboard drill-down cards / bars
+        kDashContainers = 50,
+        kDashDatasets   = 51,
+        kDashGeomBase   = 52, // payload = GeomFilter (1..4)
+
+        // Recent search history chips
+        kRecentBase = 60, // payload = index
+
+        // Table column header sorting
+        kColSortName = 70,
+        kColSortSize = 71,
+        kColSortTime = 72,
 
         // Settings navigation
         kNavBase = 100, // 100..104
@@ -113,15 +135,19 @@ private:
     void setup_tray_icon();
     void remove_tray_icon();
     void show_tray_menu();
+    void show_sort_menu();
     void show_result_context_menu(POINT screen_pt);
     void show_main_window();
     void sync_progress_timer();
     void set_page_mode(PageMode mode);
+    void rebuild_display_rows();
 
     void render();
     void draw_header(float w);
-    void draw_chips(float w);
+    float draw_chips(float w);
     float draw_progress_banner(float left_x, float width, float top);
+    float draw_suggestion_bar(float table_w, float top);
+    float draw_browse_bar(float table_w, float top);
     void draw_dashboard(float w, float top, float bottom);
     void draw_results_table(float w, float top, float bottom);
     void draw_details_drawer(float w, float top, float bottom);
@@ -177,6 +203,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_body_bold_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_small_wrap_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_metric_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_center_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_mono_;
@@ -189,7 +216,14 @@ private:
     PageMode page_mode_{PageMode::Search};
     SettingsTab settings_tab_{kTabSources};
     std::wstring current_query_;
+    std::wstring active_suggested_query_;
     int active_chip_{kChipAll};
+    GeomFilter geom_filter_{GeomFilter::All};
+    SortMode sort_mode_{SortMode::Relevance};
+    bool browse_active_{false};
+    bool browse_loading_{false};
+    std::wstring browse_title_;
+    std::vector<UiAssetRow> display_rows_;
     int hovered_btn_{-1};
     int hovered_payload_{-1};
     int hovered_row_{-1};

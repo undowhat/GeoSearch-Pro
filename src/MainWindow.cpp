@@ -90,9 +90,70 @@ std::wstring format_count(uint64_t n) {
         std::swprintf(buf, 32, L"%.2fM", static_cast<double>(n) / 1000000.0);
         return buf;
     }
-    wchar_t buf[32]{};
-    std::swprintf(buf, 32, L"%llu", static_cast<unsigned long long>(n));
-    return buf;
+    wchar_t raw[32]{};
+    std::swprintf(raw, 32, L"%llu", static_cast<unsigned long long>(n));
+    std::wstring s(raw);
+    if (s.size() <= 3) return s;
+    std::wstring out;
+    out.reserve(s.size() + 4);
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i > 0 && (s.size() - i) % 3 == 0) out.push_back(L',');
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+const wchar_t* match_field_label(uint32_t f) noexcept {
+    switch (f) {
+        case GS_KEY_PHYSICAL_NAME:    return L"物理名称";
+        case GS_KEY_DATASET_ALIAS:    return L"数据集别名";
+        case GS_KEY_STANDARD_SYNONYM: return L"行业同义词";
+        case GS_KEY_USER_ALIAS:       return L"用户别名";
+        default:                      return L"路径 / 文件名";
+    }
+}
+
+const wchar_t* sort_mode_label(SortMode m) noexcept {
+    switch (m) {
+        case SortMode::NameAsc:  return L"名称 A→Z";
+        case SortMode::SizeDesc: return L"大小 ↓";
+        case SortMode::TimeDesc: return L"时间 ↓";
+        default:                 return L"相关度";
+    }
+}
+
+bool row_matches_file_lens(const UiAssetRow& r, int chip) noexcept {
+    if (chip == 3) { // 工程/影像
+        return r.file_class == GS_FILE_CLASS_GIS_PROJECT
+            || r.file_class == GS_FILE_CLASS_GIS_LAYER
+            || r.file_class == GS_FILE_CLASS_GIS_RASTER
+            || r.file_class == GS_FILE_CLASS_GIS_TOOL;
+    }
+    if (chip == 4) { // 文档/表格/归档/图片
+        return r.file_class == GS_FILE_CLASS_DOCUMENT
+            || r.file_class == GS_FILE_CLASS_SPREADSHEET
+            || r.file_class == GS_FILE_CLASS_ARCHIVE
+            || r.file_class == GS_FILE_CLASS_IMAGE;
+    }
+    if (chip == 5) { // 脚本/目录/其他
+        return r.file_class == GS_FILE_CLASS_SCRIPT
+            || r.file_class == GS_FILE_CLASS_DIRECTORY
+            || r.file_class == GS_FILE_CLASS_GENERAL
+            || r.file_class == GS_FILE_CLASS_OTHER
+            || r.file_class == GS_FILE_CLASS_UNKNOWN;
+    }
+    return true;
+}
+
+bool row_matches_geom(const UiAssetRow& r, GeomFilter gf) noexcept {
+    if (gf == GeomFilter::All || r.kind != GS_ASSET_GIS_DATASET) return true;
+    switch (gf) {
+        case GeomFilter::Polygon:  return r.dataset_geometry == GS_GEOM_POLYGON;
+        case GeomFilter::Polyline: return r.dataset_geometry == GS_GEOM_POLYLINE;
+        case GeomFilter::Point:    return r.dataset_geometry == GS_GEOM_POINT || r.dataset_geometry == GS_GEOM_MULTIPOINT;
+        case GeomFilter::Table:    return r.dataset_geometry == GS_GEOM_TABLE;
+        default:                   return true;
+    }
 }
 
 std::wstring format_elapsed_clock(uint64_t ms) {
@@ -369,11 +430,80 @@ void MainWindow::show_tray_menu() {
     });
 }
 
+void MainWindow::show_sort_menu() {
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    float w_dip = static_cast<float>(rc.right - rc.left) / dpi_scale_;
+    POINT pt{static_cast<LONG>((w_dip - kPadX - 150.0f) * dpi_scale_), static_cast<LONG>((kHeaderH + 34.0f) * dpi_scale_)};
+    ClientToScreen(hwnd_, &pt);
+    std::vector<PopupMenuItem> items = {
+        {1, sort_mode_ == SortMode::Relevance ? L"✓  相关度优先（默认）" : L"    相关度优先（默认）", L""},
+        {2, sort_mode_ == SortMode::NameAsc   ? L"✓  名称 (A→Z)"         : L"    名称 (A→Z)",         L""},
+        {3, sort_mode_ == SortMode::SizeDesc  ? L"✓  大小 (从大到小)"     : L"    大小 (从大到小)",     L""},
+        {4, sort_mode_ == SortMode::TimeDesc  ? L"✓  修改时间 (最新优先)" : L"    修改时间 (最新优先)", L""}
+    };
+    popup_menu_.show(hinstance_, hwnd_, theme_, d2d_factory_.Get(), dwrite_factory_.Get(), pt, std::move(items), [this](int id) {
+        switch (id) {
+            case 1: sort_mode_ = SortMode::Relevance; break;
+            case 2: sort_mode_ = SortMode::NameAsc;   break;
+            case 3: sort_mode_ = SortMode::SizeDesc;  break;
+            case 4: sort_mode_ = SortMode::TimeDesc;  break;
+            default: return;
+        }
+        rebuild_display_rows();
+        scroll_y_ = 0.0f;
+        selected_row_ = -1;
+        drawer_open_ = false;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    });
+}
+
+void MainWindow::rebuild_display_rows() {
+    display_rows_.clear();
+    active_suggested_query_.clear();
+    if (!core_) return;
+
+    if (browse_active_) {
+        auto bs = core_->get_browse_snapshot();
+        if (bs) {
+            browse_title_ = bs->title;
+            display_rows_ = bs->rows;
+        }
+    } else if (!current_query_.empty()) {
+        auto snap = core_->get_results();
+        if (snap) {
+            if (!snap->suggested_query.empty() && _wcsicmp(snap->suggested_query.c_str(), current_query_.c_str()) != 0) {
+                active_suggested_query_ = snap->suggested_query;
+            }
+            display_rows_.reserve(snap->rows.size());
+            for (const auto& r : snap->rows) {
+                if (active_chip_ == kChipDatasets && !row_matches_geom(r, geom_filter_)) continue;
+                if (active_chip_ >= kChipGisFiles && active_chip_ <= kChipOther) {
+                    if (!row_matches_file_lens(r, active_chip_)) continue;
+                }
+                display_rows_.push_back(r);
+            }
+        }
+    }
+
+    if (sort_mode_ == SortMode::NameAsc) {
+        std::stable_sort(display_rows_.begin(), display_rows_.end(), [](const UiAssetRow& a, const UiAssetRow& b) {
+            return _wcsicmp(a.display_name.c_str(), b.display_name.c_str()) < 0;
+        });
+    } else if (sort_mode_ == SortMode::SizeDesc) {
+        std::stable_sort(display_rows_.begin(), display_rows_.end(), [](const UiAssetRow& a, const UiAssetRow& b) {
+            return a.file_size > b.file_size;
+        });
+    } else if (sort_mode_ == SortMode::TimeDesc) {
+        std::stable_sort(display_rows_.begin(), display_rows_.end(), [](const UiAssetRow& a, const UiAssetRow& b) {
+            return a.modified_time > b.modified_time;
+        });
+    }
+}
+
 void MainWindow::show_result_context_menu(POINT screen_pt) {
-    if (selected_row_ < 0 || !core_) return;
-    auto snap = core_->get_results();
-    if (!snap || selected_row_ >= static_cast<int>(snap->rows.size())) return;
-    const auto row = snap->rows[static_cast<size_t>(selected_row_)];
+    if (selected_row_ < 0 || selected_row_ >= static_cast<int>(display_rows_.size())) return;
+    const auto row = display_rows_[static_cast<size_t>(selected_row_)];
     std::vector<PopupMenuItem> items = {
         {1, L"打开",                 L"Enter"},
         {2, L"在资源管理器中定位",    L"Ctrl+Enter"},
@@ -424,6 +554,7 @@ void MainWindow::create_device_independent() {
     make_fmt(font, DWRITE_FONT_WEIGHT_REGULAR,   13.0f, fmt_body_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, fmt_body_bold_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_REGULAR,   11.5f, fmt_small_.GetAddressOf());
+    make_fmt(font, DWRITE_FONT_WEIGHT_REGULAR,   11.5f, fmt_small_wrap_.GetAddressOf(), true);
     make_fmt(font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0f, fmt_metric_.GetAddressOf());
     make_fmt(font, DWRITE_FONT_WEIGHT_MEDIUM,    12.5f, fmt_center_.GetAddressOf());
     make_fmt(L"Cascadia Mono", DWRITE_FONT_WEIGHT_REGULAR, 12.0f, fmt_mono_.GetAddressOf(), true);
@@ -520,8 +651,7 @@ LRESULT CALLBACK MainWindow::search_edit_proc(HWND hwnd, UINT msg, WPARAM wparam
     if (self && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)) InvalidateRect(self->hwnd_, nullptr, FALSE);
     if (msg == WM_KEYDOWN && self) {
         if (wparam == VK_DOWN) {
-            auto snap = self->core_ ? self->core_->get_results() : nullptr;
-            int n = snap ? static_cast<int>(snap->rows.size()) : 0;
+            int n = static_cast<int>(self->display_rows_.size());
             if (n > 0) self->select_row(std::min(n - 1, self->selected_row_ + 1));
             return 0;
         }
@@ -687,9 +817,21 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         case WM_APP_RESULTS_READY: {
+            rebuild_display_rows();
             scroll_y_ = 0.0f;
             selected_row_ = -1;
             drawer_open_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_APP_BROWSE_READY: {
+            browse_loading_ = false;
+            if (browse_active_) {
+                rebuild_display_rows();
+                scroll_y_ = 0.0f;
+                selected_row_ = -1;
+                drawer_open_ = false;
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -733,7 +875,9 @@ uint32_t MainWindow::current_kind_mask() const noexcept {
     switch (active_chip_) {
         case kChipDatasets:   return (1u << GS_ASSET_GIS_DATASET);
         case kChipContainers: return (1u << GS_ASSET_GIS_CONTAINER);
-        case kChipFiles:      return (1u << GS_ASSET_FILE) | (1u << GS_ASSET_DIRECTORY);
+        case kChipGisFiles:
+        case kChipDocs:
+        case kChipOther:      return (1u << GS_ASSET_FILE) | (1u << GS_ASSET_DIRECTORY);
         default:              return GS_ASSET_KIND_MASK_ALL;
     }
 }
@@ -743,21 +887,24 @@ void MainWindow::on_search_text_changed() {
     std::wstring q(static_cast<size_t>(std::max(0, len)), L'\0');
     if (len > 0) GetWindowTextW(search_edit_, q.data(), len + 1);
     current_query_ = std::move(q);
-    if (current_query_.empty()) drawer_open_ = false;
-    if (core_) core_->submit_search(current_query_, current_kind_mask(), settings_.result_limit, settings_.build_search_flags(), hwnd_);
+    if (!current_query_.empty()) browse_active_ = false;
+    if (current_query_.empty() && !browse_active_) {
+        drawer_open_ = false;
+        display_rows_.clear();
+        active_suggested_query_.clear();
+    }
+    uint32_t req_limit = (active_chip_ >= kChipGisFiles) ? std::max<uint32_t>(settings_.result_limit, 1000u) : settings_.result_limit;
+    if (core_) core_->submit_search(current_query_, current_kind_mask(), req_limit, settings_.build_search_flags(), hwnd_);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::select_row(int idx) {
     selected_row_ = idx;
     drawer_open_ = (idx >= 0);
-    if (idx >= 0 && core_) {
-        auto snap = core_->get_results();
-        if (snap && idx < static_cast<int>(snap->rows.size())) {
-            const auto& row = snap->rows[static_cast<size_t>(idx)];
-            if (row.kind == GS_ASSET_GIS_DATASET && row.dataset_id != UINT32_MAX) {
-                core_->request_dataset_metadata(row.dataset_id);
-            }
+    if (idx >= 0 && core_ && idx < static_cast<int>(display_rows_.size())) {
+        const auto& row = display_rows_[static_cast<size_t>(idx)];
+        if (row.kind == GS_ASSET_GIS_DATASET && row.dataset_id != UINT32_MAX) {
+            core_->request_dataset_metadata(row.dataset_id);
         }
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -771,10 +918,10 @@ void MainWindow::on_mouse_move(float x, float y) {
     }
 
     int new_row = -1;
-    if (page_mode_ == PageMode::Search && !current_query_.empty() && x < last_table_right_ && y >= last_table_top_ && y <= last_table_bottom_) {
+    const bool list_mode = (!current_query_.empty() || browse_active_);
+    if (page_mode_ == PageMode::Search && list_mode && x < last_table_right_ && y >= last_table_top_ && y <= last_table_bottom_) {
         int idx = static_cast<int>((y - last_table_top_ + scroll_y_) / kRowHeight);
-        auto snap = core_ ? core_->get_results() : nullptr;
-        if (snap && idx >= 0 && idx < static_cast<int>(snap->rows.size())) new_row = idx;
+        if (idx >= 0 && idx < static_cast<int>(display_rows_.size())) new_row = idx;
     }
 
     if (new_btn != hovered_btn_ || new_payload != hovered_payload_ || new_row != hovered_row_) {
@@ -838,22 +985,109 @@ void MainWindow::on_mouse_down(float x, float y, bool is_double_click) {
             }
             return;
         }
-        if (hr.id >= kChipAll && hr.id <= kChipFiles) {
+        if (hr.id >= kChipAll && hr.id <= kChipOther) {
             active_chip_ = hr.id;
-            if (core_ && !current_query_.empty()) {
-                core_->submit_search(current_query_, current_kind_mask(), settings_.result_limit, settings_.build_search_flags(), hwnd_);
+            if (active_chip_ != kChipDatasets) geom_filter_ = GeomFilter::All;
+            if (browse_active_) {
+                if (active_chip_ == kChipContainers && core_) {
+                    browse_loading_ = true; browse_title_ = L"全部 GIS 容器浏览"; display_rows_.clear();
+                    core_->request_browse_containers();
+                } else if (active_chip_ == kChipDatasets && core_) {
+                    browse_loading_ = true; browse_title_ = L"矢量/表数据集浏览"; display_rows_.clear();
+                    core_->request_browse_datasets(geom_filter_);
+                } else { browse_active_ = false; browse_loading_ = false; rebuild_display_rows(); }
+            } else if (core_ && !current_query_.empty()) {
+                uint32_t req_limit = (active_chip_ >= kChipGisFiles) ? std::max<uint32_t>(settings_.result_limit, 1000u) : settings_.result_limit;
+                core_->submit_search(current_query_, current_kind_mask(), req_limit, settings_.build_search_flags(), hwnd_);
             }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kGeomBase) {
+            geom_filter_ = static_cast<GeomFilter>(hr.payload);
+            if (browse_active_ && core_) { browse_loading_ = true; display_rows_.clear(); core_->request_browse_datasets(geom_filter_); }
+            else { rebuild_display_rows(); scroll_y_ = 0.0f; selected_row_ = -1; drawer_open_ = false; }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kBtnSortMenu) { show_sort_menu(); return; }
+        if (hr.id == kBtnSuggestion && !active_suggested_query_.empty()) {
+            SetWindowTextW(search_edit_, active_suggested_query_.c_str());
+            SetFocus(search_edit_);
+            SendMessageW(search_edit_, EM_SETSEL, static_cast<WPARAM>(active_suggested_query_.size()), static_cast<LPARAM>(active_suggested_query_.size()));
+            return;
+        }
+        if (hr.id == kBtnBrowseBack) {
+            browse_active_ = false;
+            browse_loading_ = false;
+            drawer_open_ = false;
+            selected_row_ = -1;
+            display_rows_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kDashContainers && core_) {
+            browse_active_ = true;
+            browse_loading_ = true;
+            browse_title_ = L"全部 GIS 容器浏览";
+            display_rows_.clear();
+            active_chip_ = kChipContainers;
+            core_->request_browse_containers();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kDashDatasets && core_) {
+            browse_active_ = true;
+            browse_loading_ = true;
+            browse_title_ = L"全部矢量/表数据集浏览";
+            display_rows_.clear();
+            active_chip_ = kChipDatasets;
+            geom_filter_ = GeomFilter::All;
+            core_->request_browse_datasets(GeomFilter::All);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kDashGeomBase && core_) {
+            browse_active_ = true;
+            browse_loading_ = true;
+            browse_title_ = L"数据集筛选浏览";
+            display_rows_.clear();
+            active_chip_ = kChipDatasets;
+            geom_filter_ = static_cast<GeomFilter>(hr.payload);
+            core_->request_browse_datasets(geom_filter_);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kRecentBase && hr.payload >= 0 && hr.payload < static_cast<int>(settings_.recent_searches.size())) {
+            std::wstring q = settings_.recent_searches[static_cast<size_t>(hr.payload)];
+            SetWindowTextW(search_edit_, q.c_str());
+            SetFocus(search_edit_);
+            SendMessageW(search_edit_, EM_SETSEL, static_cast<WPARAM>(q.size()), static_cast<LPARAM>(q.size()));
+            return;
+        }
+        if (hr.id == kBtnClearHistory) {
+            settings_.recent_searches.clear();
+            settings_.save();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (hr.id == kColSortName || hr.id == kColSortSize || hr.id == kColSortTime) {
+            SortMode target = (hr.id == kColSortName) ? SortMode::NameAsc
+                            : (hr.id == kColSortSize) ? SortMode::SizeDesc
+                                                      : SortMode::TimeDesc;
+            sort_mode_ = (sort_mode_ == target) ? SortMode::Relevance : target;
+            rebuild_display_rows();
+            scroll_y_ = 0.0f;
+            selected_row_ = -1;
+            drawer_open_ = false;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
         if (hr.id == kBtnClearSearch) { SetWindowTextW(search_edit_, L""); SetFocus(search_edit_); return; }
         if (hr.id == kBtnDrawerClose) { drawer_open_ = false; InvalidateRect(hwnd_, nullptr, FALSE); return; }
         if (hr.id == kBtnDrawerOpen)  { open_selected_item(false); return; }
-        if (hr.id == kBtnDrawerCopy && core_ && selected_row_ >= 0) {
-            auto snap = core_->get_results();
-            if (snap && selected_row_ < static_cast<int>(snap->rows.size())) {
-                copy_to_clipboard(snap->rows[static_cast<size_t>(selected_row_)].full_path);
-            }
+        if (hr.id == kBtnDrawerCopy && selected_row_ >= 0 && selected_row_ < static_cast<int>(display_rows_.size())) {
+            copy_to_clipboard(display_rows_[static_cast<size_t>(selected_row_)].full_path);
             return;
         }
         // Search toggles
@@ -894,10 +1128,9 @@ void MainWindow::on_mouse_down(float x, float y, bool is_double_click) {
         if (hr.id == kBtnDiagCopy && core_) { copy_to_clipboard(core_->get_status().diagnostics_text); return; }
     }
 
-    if (page_mode_ == PageMode::Search && !current_query_.empty() && x < last_table_right_ && y >= last_table_top_ && y <= last_table_bottom_) {
+    if (page_mode_ == PageMode::Search && (!current_query_.empty() || browse_active_) && x < last_table_right_ && y >= last_table_top_ && y <= last_table_bottom_) {
         int idx = static_cast<int>((y - last_table_top_ + scroll_y_) / kRowHeight);
-        auto snap = core_ ? core_->get_results() : nullptr;
-        if (snap && idx >= 0 && idx < static_cast<int>(snap->rows.size())) {
+        if (idx >= 0 && idx < static_cast<int>(display_rows_.size())) {
             select_row(idx);
             if (is_double_click) open_selected_item(false);
         }
@@ -905,10 +1138,9 @@ void MainWindow::on_mouse_down(float x, float y, bool is_double_click) {
 }
 
 void MainWindow::on_right_click(float x, float y, POINT screen_pt) {
-    if (page_mode_ == PageMode::Search && !current_query_.empty() && x < last_table_right_ && y >= last_table_top_ && y <= last_table_bottom_) {
+    if (page_mode_ == PageMode::Search && (!current_query_.empty() || browse_active_) && x < last_table_right_ && y >= last_table_top_ && y <= last_table_bottom_) {
         int idx = static_cast<int>((y - last_table_top_ + scroll_y_) / kRowHeight);
-        auto snap = core_ ? core_->get_results() : nullptr;
-        if (snap && idx >= 0 && idx < static_cast<int>(snap->rows.size())) {
+        if (idx >= 0 && idx < static_cast<int>(display_rows_.size())) {
             select_row(idx);
             show_result_context_menu(screen_pt);
         }
@@ -922,7 +1154,7 @@ void MainWindow::on_mouse_wheel(short delta) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    if (current_query_.empty()) return;
+    if (current_query_.empty() && !browse_active_) return;
     scroll_y_ -= (static_cast<float>(delta) / WHEEL_DELTA) * (kRowHeight * 2.5f);
     clamp_scroll();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -933,10 +1165,8 @@ void MainWindow::clamp_scroll() {
 }
 
 void MainWindow::open_selected_item(bool locate_only) {
-    if (selected_row_ < 0 || !core_) return;
-    auto snap = core_->get_results();
-    if (!snap || selected_row_ >= static_cast<int>(snap->rows.size())) return;
-    const auto& row = snap->rows[static_cast<size_t>(selected_row_)];
+    if (selected_row_ < 0 || selected_row_ >= static_cast<int>(display_rows_.size())) return;
+    const auto& row = display_rows_[static_cast<size_t>(selected_row_)];
     if (row.full_path.empty()) return;
     if (locate_only || row.kind == GS_ASSET_GIS_DATASET) {
         std::wstring param = L"/select,\"" + row.full_path + L"\"";
@@ -1128,35 +1358,105 @@ void MainWindow::draw_header(float w) {
         page_mode_ == PageMode::Settings, hovered_btn_ == kBtnSettings, fmt_center_.Get());
 }
 
-void MainWindow::draw_chips(float w) {
+float MainWindow::draw_chips(float w) {
     struct ChipDef { int id; const wchar_t* text; float width; };
     const ChipDef chips[] = {
-        {kChipAll,        L"全部资产", 80.0f},
-        {kChipDatasets,   L"矢量图层", 80.0f},
-        {kChipContainers, L"GIS 容器", 80.0f},
-        {kChipFiles,      L"文件/目录", 86.0f}
+        {kChipAll,        L"全部",      54.0f},
+        {kChipDatasets,   L"矢量图层",  76.0f},
+        {kChipContainers, L"GIS 容器",  76.0f},
+        {kChipGisFiles,   L"工程/影像", 82.0f},
+        {kChipDocs,       L"文档/表格", 82.0f},
+        {kChipOther,      L"脚本/其他", 82.0f}
     };
     float x = kPadX;
     for (const auto& c : chips) {
         D2D1_RECT_F r = D2D1::RectF(x, kHeaderH + 4.0f, x + c.width, kHeaderH + 32.0f);
         hit_rects_.push_back({r, c.id, 0});
         draw_rounded_button(r, c.text, active_chip_ == c.id, hovered_btn_ == c.id, fmt_center_.Get());
-        x += c.width + 8.0f;
+        x += c.width + 6.0f;
     }
 
-    if (w >= 760.0f) {
+    // Right-aligned Fluent Sort button (never unstyled Win32 ComboBox)
+    std::wstring sort_lbl = std::wstring(L"排序：") + sort_mode_label(sort_mode_) + L"  ▾";
+    D2D1_RECT_F sort_r = D2D1::RectF(w - kPadX - 126.0f, kHeaderH + 4.0f, w - kPadX, kHeaderH + 32.0f);
+    hit_rects_.push_back({sort_r, kBtnSortMenu, 0});
+    draw_rounded_button(sort_r, sort_lbl.c_str(), sort_mode_ != SortMode::Relevance, hovered_btn_ == kBtnSortMenu, fmt_center_.Get());
+
+    if (w >= 900.0f && sort_r.left - x > 180.0f) {
         brush_->SetColor(theme_.placeholder);
         const wchar_t* hint = settings_.hotkey_mode == HotkeyMode::AltSpace
-            ? L"Alt+Space 快速唤起  ·  支持直接拖入文件夹/容器建库"
-            : L"Ctrl+Shift+F 快速唤起  ·  支持直接拖入文件夹/容器建库";
+            ? L"Alt+Space 快速唤起"
+            : L"Ctrl+Shift+F 快速唤起";
         fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         rt_->DrawTextW(hint, static_cast<UINT32>(std::wcslen(hint)), fmt_small_.Get(),
-            D2D1::RectF(x + 20.0f, kHeaderH + 4.0f, w - kPadX, kHeaderH + 32.0f), brush_.Get());
+            D2D1::RectF(x + 12.0f, kHeaderH + 4.0f, sort_r.left - 14.0f, kHeaderH + 32.0f), brush_.Get());
         fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
+    float bottom_y = kHeaderH + kChipBarH;
+    // Contextual Geometry sub-filter bar shown only on 矢量图层 lens
+    if (active_chip_ == kChipDatasets) {
+        struct GeomDef { GeomFilter gf; const wchar_t* label; float width; };
+        const GeomDef gdefs[] = {
+            {GeomFilter::All,      L"全部几何", 72.0f},
+            {GeomFilter::Polygon,  L"面 (Polygon)", 88.0f},
+            {GeomFilter::Polyline, L"线 (Polyline)", 90.0f},
+            {GeomFilter::Point,    L"点 (Point)", 76.0f},
+            {GeomFilter::Table,    L"属性表 (Table)", 94.0f}
+        };
+        float gx = kPadX;
+        for (const auto& gd : gdefs) {
+            D2D1_RECT_F gr = D2D1::RectF(gx, bottom_y - 2.0f, gx + gd.width, bottom_y + 24.0f);
+            hit_rects_.push_back({gr, kGeomBase, static_cast<int>(gd.gf)});
+            bool active = (geom_filter_ == gd.gf);
+            bool hov = (hovered_btn_ == kGeomBase && hovered_payload_ == static_cast<int>(gd.gf));
+            if (active) {
+                brush_->SetColor(theme_.accent_soft);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(gr, 13.0f, 13.0f), brush_.Get());
+                brush_->SetColor(theme_.accent);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(gr, 13.0f, 13.0f), brush_.Get(), 1.0f);
+                brush_->SetColor(theme_.accent);
+            } else {
+                brush_->SetColor(hov ? theme_.hover : theme_.surface_subtle);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(gr, 13.0f, 13.0f), brush_.Get());
+                brush_->SetColor(theme_.muted);
+            }
+            rt_->DrawTextW(gd.label, static_cast<UINT32>(std::wcslen(gd.label)), fmt_center_.Get(), gr, brush_.Get());
+            gx += gd.width + 8.0f;
+        }
+        bottom_y += 34.0f;
+    }
+
     brush_->SetColor(theme_.line);
-    rt_->DrawLine(D2D1::Point2F(0.0f, kHeaderH + kChipBarH - 1.0f), D2D1::Point2F(w, kHeaderH + kChipBarH - 1.0f), brush_.Get(), 1.0f);
+    rt_->DrawLine(D2D1::Point2F(0.0f, bottom_y - 1.0f), D2D1::Point2F(w, bottom_y - 1.0f), brush_.Get(), 1.0f);
+    return bottom_y;
+}
+
+float MainWindow::draw_suggestion_bar(float table_w, float top) {
+    if (active_suggested_query_.empty()) return top;
+    const float h = 34.0f;
+    D2D1_RECT_F sr = D2D1::RectF(kPadX, top + 6.0f, table_w - kPadX, top + 6.0f + h);
+    hit_rects_.push_back({sr, kBtnSuggestion, 0});
+    brush_->SetColor(hovered_btn_ == kBtnSuggestion ? theme_.accent_soft : theme_.surface_subtle);
+    rt_->FillRoundedRectangle(D2D1::RoundedRect(sr, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall), brush_.Get());
+    brush_->SetColor(theme_.accent);
+    rt_->DrawRoundedRectangle(D2D1::RoundedRect(sr, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall), brush_.Get(), 0.8f);
+    std::wstring msg = L"您是不是要找： " + active_suggested_query_ + L"    （点击替换搜索）";
+    rt_->DrawTextW(msg.c_str(), static_cast<UINT32>(msg.size()), fmt_body_.Get(),
+        D2D1::RectF(sr.left + 12.0f, sr.top, sr.right - 12.0f, sr.bottom), brush_.Get());
+    return top + h + 12.0f;
+}
+
+float MainWindow::draw_browse_bar(float table_w, float top) {
+    const float h = 38.0f;
+    D2D1_RECT_F br = D2D1::RectF(kPadX, top + 8.0f, kPadX + 94.0f, top + 8.0f + 28.0f);
+    hit_rects_.push_back({br, kBtnBrowseBack, 0});
+    draw_rounded_button(br, L"← 返回概览", false, hovered_btn_ == kBtnBrowseBack, fmt_center_.Get());
+    brush_->SetColor(theme_.text);
+    std::wstring title = browse_title_ + (browse_loading_ ? L"  ·  加载中..." : (L"  ·  共 " + format_count(display_rows_.size()) + L" 项"));
+    rt_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), fmt_body_bold_.Get(),
+        D2D1::RectF(br.right + 14.0f, top + 6.0f, table_w - kPadX, top + 38.0f), brush_.Get());
+    return top + h + 4.0f;
 }
 
 float MainWindow::draw_progress_banner(float left_x, float width, float top) {
@@ -1351,14 +1651,23 @@ void MainWindow::draw_dashboard(float w, float top, float bottom) {
     };
     for (int i = 0; i < 4; ++i) {
         D2D1_RECT_F cr = D2D1::RectF(x0 + i * (card_w + gap), y, x0 + i * (card_w + gap) + card_w, y + card_h);
-        brush_->SetColor(theme_.card);
+        int click_id = (i == 0) ? kDashContainers : (i == 1 ? kDashDatasets : -1);
+        if (click_id >= 0) hit_rects_.push_back({cr, click_id, 0});
+        bool hov = (click_id >= 0 && hovered_btn_ == click_id);
+        brush_->SetColor(hov ? theme_.hover : theme_.card);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(cr, ThemeTokens::kRadiusMedium, ThemeTokens::kRadiusMedium), brush_.Get());
-        brush_->SetColor(theme_.card_border);
+        brush_->SetColor(hov ? theme_.accent : theme_.card_border);
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(cr, ThemeTokens::kRadiusMedium, ThemeTokens::kRadiusMedium), brush_.Get(), 1.0f);
         brush_->SetColor(cards[i].accent);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cr.left + 16.0f, cr.top + 16.0f, cr.left + 20.0f, cr.top + 32.0f), 2.0f, 2.0f), brush_.Get());
         brush_->SetColor(theme_.muted);
-        rt_->DrawTextW(cards[i].label, static_cast<UINT32>(std::wcslen(cards[i].label)), fmt_small_.Get(), D2D1::RectF(cr.left + 28.0f, cr.top + 14.0f, cr.right - 14.0f, cr.top + 32.0f), brush_.Get());
+        rt_->DrawTextW(cards[i].label, static_cast<UINT32>(std::wcslen(cards[i].label)), fmt_small_.Get(), D2D1::RectF(cr.left + 28.0f, cr.top + 14.0f, cr.right - 50.0f, cr.top + 32.0f), brush_.Get());
+        if (click_id >= 0) {
+            brush_->SetColor(hov ? theme_.accent : theme_.placeholder);
+            fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            rt_->DrawTextW(L"浏览 ›", 4, fmt_small_.Get(), D2D1::RectF(cr.right - 58.0f, cr.top + 14.0f, cr.right - 14.0f, cr.top + 32.0f), brush_.Get());
+            fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
         std::wstring val_s = format_count(cards[i].val);
         brush_->SetColor(theme_.text);
         rt_->DrawTextW(val_s.c_str(), static_cast<UINT32>(val_s.size()), fmt_metric_.Get(), D2D1::RectF(cr.left + 16.0f, cr.top + 38.0f, cr.right - 14.0f, cr.top + 74.0f), brush_.Get());
@@ -1374,19 +1683,25 @@ void MainWindow::draw_dashboard(float w, float top, float bottom) {
         brush_->SetColor(theme_.card_border);
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(gr, ThemeTokens::kRadiusMedium, ThemeTokens::kRadiusMedium), brush_.Get(), 1.0f);
         brush_->SetColor(theme_.text);
-        const wchar_t* gh = L"几何类型分布";
+        const wchar_t* gh = L"几何类型分布（点击任意类型下钻浏览）";
         rt_->DrawTextW(gh, static_cast<UINT32>(std::wcslen(gh)), fmt_body_bold_.Get(), D2D1::RectF(gr.left + 20.0f, gr.top + 16.0f, gr.right - 20.0f, gr.top + 36.0f), brush_.Get());
-        struct GeomBar { const wchar_t* name; uint64_t count; };
+        struct GeomBar { const wchar_t* name; uint64_t count; GeomFilter gf; };
         GeomBar bars[] = {
-            {L"面 (Polygon)",  stats.geom_counts[GS_GEOM_POLYGON]},
-            {L"线 (Polyline)", stats.geom_counts[GS_GEOM_POLYLINE]},
-            {L"点 (Point)",    stats.geom_counts[GS_GEOM_POINT] + stats.geom_counts[GS_GEOM_MULTIPOINT]},
-            {L"表 (Table)",    stats.geom_counts[GS_GEOM_TABLE]}
+            {L"面 (Polygon)",  stats.geom_counts[GS_GEOM_POLYGON], GeomFilter::Polygon},
+            {L"线 (Polyline)", stats.geom_counts[GS_GEOM_POLYLINE], GeomFilter::Polyline},
+            {L"点 (Point)",    stats.geom_counts[GS_GEOM_POINT] + stats.geom_counts[GS_GEOM_MULTIPOINT], GeomFilter::Point},
+            {L"表 (Table)",    stats.geom_counts[GS_GEOM_TABLE], GeomFilter::Table}
         };
         float bw = (content_w - 40.0f - 48.0f) * 0.25f;
         for (int i = 0; i < 4; ++i) {
             float bx = gr.left + 20.0f + i * (bw + 16.0f);
             float by = gr.top + 54.0f;
+            D2D1_RECT_F hit_b = D2D1::RectF(bx - 6.0f, by - 6.0f, bx + bw + 6.0f, by + 64.0f);
+            hit_rects_.push_back({hit_b, kDashGeomBase, static_cast<int>(bars[i].gf)});
+            if (hovered_btn_ == kDashGeomBase && hovered_payload_ == static_cast<int>(bars[i].gf)) {
+                brush_->SetColor(theme_.hover);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(hit_b, 8.0f, 8.0f), brush_.Get());
+            }
             float ratio = static_cast<float>(bars[i].count) / static_cast<float>(std::max<uint64_t>(1, stats.num_datasets));
             brush_->SetColor(theme_.muted);
             rt_->DrawTextW(bars[i].name, static_cast<UINT32>(std::wcslen(bars[i].name)), fmt_small_.Get(), D2D1::RectF(bx, by, bx + bw, by + 18.0f), brush_.Get());
@@ -1400,12 +1715,37 @@ void MainWindow::draw_dashboard(float w, float top, float bottom) {
             brush_->SetColor(theme_.text);
             rt_->DrawTextW(cnt.c_str(), static_cast<UINT32>(cnt.size()), fmt_body_bold_.Get(), D2D1::RectF(bx, by + 40.0f, bx + bw, by + 60.0f), brush_.Get());
         }
+        y += 150.0f;
+    }
+
+    // Recent search history chips
+    if (!settings_.recent_searches.empty() && y + 60.0f < bottom) {
+        brush_->SetColor(theme_.muted);
+        rt_->DrawTextW(L"最近搜索", 4, fmt_small_.Get(), D2D1::RectF(x0, y, x0 + 80.0f, y + 22.0f), brush_.Get());
+        D2D1_RECT_F clr_r = D2D1::RectF(x0 + content_w - 56.0f, y, x0 + content_w, y + 22.0f);
+        hit_rects_.push_back({clr_r, kBtnClearHistory, 0});
+        brush_->SetColor(hovered_btn_ == kBtnClearHistory ? theme_.accent : theme_.placeholder);
+        fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        rt_->DrawTextW(L"清空历史", 4, fmt_small_.Get(), clr_r, brush_.Get());
+        fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        float rx = x0;
+        float ry = y + 28.0f;
+        const size_t max_hist = std::min<size_t>(settings_.recent_searches.size(), 8);
+        for (size_t i = 0; i < max_hist; ++i) {
+            const auto& q = settings_.recent_searches[i];
+            float chip_w = std::clamp(static_cast<float>(q.size()) * 13.0f + 28.0f, 64.0f, 220.0f);
+            if (rx + chip_w > x0 + content_w) break;
+            D2D1_RECT_F hr = D2D1::RectF(rx, ry, rx + chip_w, ry + 30.0f);
+            hit_rects_.push_back({hr, kRecentBase, static_cast<int>(i)});
+            draw_rounded_button(hr, q.c_str(), false, hovered_btn_ == kRecentBase && hovered_payload_ == static_cast<int>(i), fmt_center_.Get());
+            rx += chip_w + 8.0f;
+        }
     }
 }
 
 void MainWindow::draw_results_table(float table_w, float top, float bottom) {
-    auto snap = core_ ? core_->get_results() : nullptr;
-    const size_t n = snap ? snap->rows.size() : 0;
+    const size_t n = display_rows_.size();
     last_table_right_ = table_w;
 
     float col_name_l = kPadX;
@@ -1415,12 +1755,28 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
     float col_kind_l = col_size_l - 82.0f;
     float col_name_r = std::max(col_name_l + 180.0f, col_kind_l - 12.0f);
 
-    brush_->SetColor(theme_.muted);
-    rt_->DrawTextW(L"名称 / 路径", 7, fmt_small_.Get(), D2D1::RectF(col_name_l + 34.0f, top, col_name_r, top + kTableHeaderHeight), brush_.Get());
+    // Clickable column headers for instant sort toggle
+    D2D1_RECT_F h_name = D2D1::RectF(col_name_l + 34.0f, top, col_name_r, top + kTableHeaderHeight);
+    hit_rects_.push_back({h_name, kColSortName, 0});
+    brush_->SetColor((sort_mode_ == SortMode::NameAsc || hovered_btn_ == kColSortName) ? theme_.accent : theme_.muted);
+    const wchar_t* name_hdr = sort_mode_ == SortMode::NameAsc ? L"名称 / 路径  ↑" : L"名称 / 路径";
+    rt_->DrawTextW(name_hdr, static_cast<UINT32>(std::wcslen(name_hdr)), fmt_small_.Get(), h_name, brush_.Get());
+
     if (col_kind_l > col_name_l + 180.0f) {
+        brush_->SetColor(theme_.muted);
         rt_->DrawTextW(L"类型", 2, fmt_small_.Get(), D2D1::RectF(col_kind_l, top, col_size_l - 8.0f, top + kTableHeaderHeight), brush_.Get());
-        rt_->DrawTextW(L"大小", 2, fmt_small_.Get(), D2D1::RectF(col_size_l, top, col_time_l - 8.0f, top + kTableHeaderHeight), brush_.Get());
-        rt_->DrawTextW(L"修改时间", 4, fmt_small_.Get(), D2D1::RectF(col_time_l, top, col_time_r, top + kTableHeaderHeight), brush_.Get());
+
+        D2D1_RECT_F h_size = D2D1::RectF(col_size_l, top, col_time_l - 8.0f, top + kTableHeaderHeight);
+        hit_rects_.push_back({h_size, kColSortSize, 0});
+        brush_->SetColor((sort_mode_ == SortMode::SizeDesc || hovered_btn_ == kColSortSize) ? theme_.accent : theme_.muted);
+        const wchar_t* sz_hdr = sort_mode_ == SortMode::SizeDesc ? L"大小  ↓" : L"大小";
+        rt_->DrawTextW(sz_hdr, static_cast<UINT32>(std::wcslen(sz_hdr)), fmt_small_.Get(), h_size, brush_.Get());
+
+        D2D1_RECT_F h_time = D2D1::RectF(col_time_l, top, col_time_r, top + kTableHeaderHeight);
+        hit_rects_.push_back({h_time, kColSortTime, 0});
+        brush_->SetColor((sort_mode_ == SortMode::TimeDesc || hovered_btn_ == kColSortTime) ? theme_.accent : theme_.muted);
+        const wchar_t* tm_hdr = sort_mode_ == SortMode::TimeDesc ? L"修改时间  ↓" : L"修改时间";
+        rt_->DrawTextW(tm_hdr, static_cast<UINT32>(std::wcslen(tm_hdr)), fmt_small_.Get(), h_time, brush_.Get());
     }
     brush_->SetColor(theme_.line);
     rt_->DrawLine(D2D1::Point2F(0.0f, top + kTableHeaderHeight), D2D1::Point2F(table_w, top + kTableHeaderHeight), brush_.Get(), 1.0f);
@@ -1432,7 +1788,9 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
 
     if (n == 0) {
         brush_->SetColor(theme_.muted);
-        const wchar_t* msg = L"未找到匹配资产，尝试缩短关键词或使用拼音首字母检索";
+        const wchar_t* msg = browse_loading_ ? L"正在从索引加载资产列表..."
+                           : browse_active_  ? L"该分类下暂无资产记录"
+                                             : L"未找到匹配资产，尝试切换透镜、缩短关键词或使用拼音首字母检索";
         rt_->DrawTextW(msg, static_cast<UINT32>(std::wcslen(msg)), fmt_center_.Get(), D2D1::RectF(0.0f, list_top, table_w, bottom), brush_.Get());
         max_scroll_y_ = 0.0f;
         return;
@@ -1448,7 +1806,7 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
     rt_->PushAxisAlignedClip(D2D1::RectF(0.0f, list_top, table_w, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
     for (size_t i = first; i < last; ++i) {
         float ry = list_top + static_cast<float>(i) * kRowHeight - scroll_y_;
-        const auto& row = snap->rows[i];
+        const auto& row = display_rows_[i];
 
         D2D1_RECT_F row_r = D2D1::RectF(10.0f, ry + 2.0f, table_w - 14.0f, ry + kRowHeight - 2.0f);
         if (static_cast<int>(i) == selected_row_) {
@@ -1491,10 +1849,8 @@ void MainWindow::draw_results_table(float table_w, float top, float bottom) {
 }
 
 void MainWindow::draw_details_drawer(float w, float top, float bottom) {
-    if (!drawer_open_ || selected_row_ < 0 || !core_) return;
-    auto snap = core_->get_results();
-    if (!snap || selected_row_ >= static_cast<int>(snap->rows.size())) return;
-    const auto& row = snap->rows[static_cast<size_t>(selected_row_)];
+    if (!drawer_open_ || selected_row_ < 0 || selected_row_ >= static_cast<int>(display_rows_.size())) return;
+    const auto& row = display_rows_[static_cast<size_t>(selected_row_)];
 
     float left = w - kDrawerWidth;
     brush_->SetColor(theme_.surface_subtle);
@@ -1534,7 +1890,7 @@ void MainWindow::draw_details_drawer(float w, float top, float bottom) {
     draw_kv(L"大小", format_bytes(row.file_size));
     draw_kv(L"修改时间", format_filetime(row.modified_time));
 
-    if (row.kind == GS_ASSET_GIS_DATASET && row.dataset_id != UINT32_MAX) {
+    if (row.kind == GS_ASSET_GIS_DATASET && row.dataset_id != UINT32_MAX && core_) {
         auto meta = core_->get_dataset_details();
         if (meta.dataset_id == row.dataset_id && meta.loaded) {
             draw_kv(L"几何类型", geom_name(meta.geometry_type));
@@ -1545,6 +1901,26 @@ void MainWindow::draw_details_drawer(float w, float top, float bottom) {
         }
     }
     draw_kv(L"位置路径", row.full_path.empty() ? L"-" : row.full_path);
+
+        // Match explanation card (strictly from Core C ABI gs_asset_results_get_explain)
+    if (!browse_active_ && !current_query_.empty() && y + 64.0f < bottom - 56.0f) {
+        D2D1_RECT_F er = D2D1::RectF(left + 14.0f, y, w - 14.0f, std::min(bottom - 58.0f, y + 86.0f));
+        brush_->SetColor(theme_.card);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(er, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall), brush_.Get());
+        brush_->SetColor(theme_.card_border);
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(er, ThemeTokens::kRadiusSmall, ThemeTokens::kRadiusSmall), brush_.Get(), 1.0f);
+
+        std::wstring hdr = std::wstring(L"命中依据 · ") + match_field_label(row.match_field);
+        if (row.match_score > 0) hdr += L" (得分 " + std::to_wstring(row.match_score) + L")";
+        brush_->SetColor(theme_.accent);
+        rt_->DrawTextW(hdr.c_str(), static_cast<UINT32>(hdr.size()), fmt_small_.Get(),
+            D2D1::RectF(er.left + 10.0f, er.top + 8.0f, er.right - 10.0f, er.top + 26.0f), brush_.Get());
+
+        std::wstring exp = row.explain_text.empty() ? L"精确/前缀匹配" : row.explain_text;
+        brush_->SetColor(theme_.muted);
+        rt_->DrawTextW(exp.c_str(), static_cast<UINT32>(exp.size()), fmt_small_wrap_.Get(),
+            D2D1::RectF(er.left + 10.0f, er.top + 28.0f, er.right - 10.0f, er.bottom - 8.0f), brush_.Get());
+    }
 
     float btn_y = bottom - 50.0f;
     D2D1_RECT_F open_r = D2D1::RectF(left + 18.0f, btn_y, left + 140.0f, btn_y + 34.0f);
@@ -1890,12 +2266,16 @@ void MainWindow::draw_status_bar(float w, float h) {
 
     auto st = core_ ? core_->get_status() : EngineUiStatus{};
     std::wstring left;
-    if (page_mode_ == PageMode::Search && !current_query_.empty()) {
+    if (page_mode_ == PageMode::Search && browse_active_) {
+        wchar_t buf[128]{};
+        std::swprintf(buf, 128, L"分类浏览：%s · 当前显示 %zu 项（双击定位）", browse_title_.c_str(), display_rows_.size());
+        left = buf;
+    } else if (page_mode_ == PageMode::Search && !current_query_.empty()) {
         auto snap = core_ ? core_->get_results() : nullptr;
         if (snap) {
-            wchar_t buf[160]{};
-            std::swprintf(buf, 160, L"共 %u 项匹配（显示前 %zu 项） · 耗时 %.2f ms%s",
-                snap->total_matched, snap->rows.size(), snap->elapsed_ms,
+            wchar_t buf[192]{};
+            std::swprintf(buf, 192, L"共 %s 项匹配（当前透镜显示 %zu 项 · 强匹配 %u） · 耗时 %.2f ms%s",
+                format_count(snap->total_matched).c_str(), display_rows_.size(), snap->strong_count, snap->elapsed_ms,
                 snap->was_fuzzy ? L" · 已启用模糊纠错" : L"");
             left = buf;
         }
@@ -1909,10 +2289,10 @@ void MainWindow::draw_status_bar(float w, float h) {
         D2D1::RectF(kPadX, top, std::max(kPadX + 100.0f, w - right_w - kPadX), h), brush_.Get());
 
     wchar_t right_buf[128]{};
-    std::swprintf(right_buf, 128, L"SDK 0.7.0  ·  %u 源 / %llu 数据集 / %llu 文件",
+    std::swprintf(right_buf, 128, L"SDK 0.7.0  ·  %u 源 / %s 数据集 / %s 文件",
         st.source_count,
-        static_cast<unsigned long long>(st.num_datasets),
-        static_cast<unsigned long long>(st.num_files));
+        format_count(st.num_datasets).c_str(),
+        format_count(st.num_files).c_str());
     fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     rt_->DrawTextW(right_buf, static_cast<UINT32>(std::wcslen(right_buf)), fmt_small_.Get(),
         D2D1::RectF(w - right_w - kPadX, top, w - kPadX, h), brush_.Get());
@@ -1934,12 +2314,17 @@ void MainWindow::render() {
     if (page_mode_ == PageMode::Settings) {
         draw_settings_view(sz.width, kHeaderH, content_bottom);
     } else {
-        draw_chips(sz.width);
-        float content_top = draw_progress_banner(kPadX, std::max(100.0f, sz.width - kPadX * 2.0f), kHeaderH + kChipBarH);
-        if (current_query_.empty()) {
+        float chips_bottom = draw_chips(sz.width);
+        float content_top = draw_progress_banner(kPadX, std::max(100.0f, sz.width - kPadX * 2.0f), chips_bottom);
+        if (current_query_.empty() && !browse_active_) {
             draw_dashboard(sz.width, content_top, content_bottom);
         } else {
             float table_w = (drawer_open_ && selected_row_ >= 0 && sz.width > 740.0f) ? (sz.width - kDrawerWidth) : sz.width;
+            if (browse_active_) {
+                content_top = draw_browse_bar(table_w, content_top);
+            } else {
+                content_top = draw_suggestion_bar(table_w, content_top);
+            }
             draw_results_table(table_w, content_top, content_bottom);
             if (table_w < sz.width) {
                 draw_details_drawer(sz.width, content_top, content_bottom);

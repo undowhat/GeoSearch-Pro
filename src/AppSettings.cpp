@@ -49,7 +49,7 @@ void AppSettings::load() {
     hotkey_mode = static_cast<HotkeyMode>(std::clamp(read_int(f, L"General", L"HotkeyMode", 0), 0, 1));
     startup_with_windows = is_autostart_enabled();
 
-    default_chip = std::clamp(read_int(f, L"Search", L"DefaultChip", 0), 0, 3);
+    default_chip = std::clamp(read_int(f, L"Search", L"DefaultChip", 0), 0, 5);
     int lim = read_int(f, L"Search", L"ResultLimit", 500);
     if (lim < 50 || lim > 1000) lim = 500;
     result_limit = static_cast<uint32_t>(lim);

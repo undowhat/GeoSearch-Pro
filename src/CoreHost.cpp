@@ -74,6 +74,7 @@ CoreHost::CoreHost(HWND notify_hwnd)
     : notify_hwnd_(notify_hwnd)
 {
     results_snapshot_.store(std::make_shared<const ResultSnapshot>(), std::memory_order_release);
+    browse_snapshot_.store(std::make_shared<const BrowseSnapshot>(), std::memory_order_release);
 }
 
 CoreHost::~CoreHost() {
@@ -149,8 +150,10 @@ void CoreHost::request_update_index()     { enqueue_maint({MaintOp::Update, L""}
 void CoreHost::request_compact_index()    { enqueue_maint({MaintOp::Compact, L""}); }
 void CoreHost::request_verify_index()     { enqueue_maint({MaintOp::Verify, L""}); }
 void CoreHost::request_repair_index()     { enqueue_maint({MaintOp::Repair, L""}); }
-void CoreHost::request_refresh_dashboard(){ enqueue_maint({MaintOp::RefreshDashboard, L""}); }
-void CoreHost::request_refresh_diagnostics(){ enqueue_maint({MaintOp::RefreshDiagnostics, L""}); }
+void CoreHost::request_refresh_dashboard(){ enqueue_maint({MaintOp::RefreshDashboard, L"", 0}); }
+void CoreHost::request_refresh_diagnostics(){ enqueue_maint({MaintOp::RefreshDiagnostics, L"", 0}); }
+void CoreHost::request_browse_containers(){ enqueue_maint({MaintOp::BrowseContainers, L"", 0}); }
+void CoreHost::request_browse_datasets(GeomFilter geom){ enqueue_maint({MaintOp::BrowseDatasets, L"", static_cast<int>(geom)}); }
 
 void CoreHost::request_dataset_metadata(uint32_t dataset_id) {
     {
@@ -426,7 +429,121 @@ void CoreHost::execute_maint_internal(const MaintTask& task) {
             refresh_sources_internal();
             refresh_dashboard_internal(true);
             break;
+        case MaintOp::BrowseContainers:
+            browse_containers_internal();
+            break;
+        case MaintOp::BrowseDatasets:
+            browse_datasets_internal(static_cast<GeomFilter>(task.param));
+            break;
     }
+}
+
+void CoreHost::browse_containers_internal() {
+    if (!engine_) return;
+    auto snap = std::make_shared<BrowseSnapshot>();
+    snap->is_containers = true;
+    snap->title = L"全部 GIS 容器浏览";
+    uint32_t cnt = gs_engine_get_container_count(engine_);
+    uint32_t cap = (cnt > 2000u) ? 2000u : cnt;
+    snap->rows.reserve(cap);
+    for (uint32_t i = 0; i < cap; ++i) {
+        gs_container_item ci{};
+        ci.struct_size = sizeof(ci);
+        if (gs_engine_get_container(engine_, i, &ci) == GS_OK) {
+            UiAssetRow row;
+            row.kind = GS_ASSET_GIS_CONTAINER;
+            row.container_type = ci.container_type;
+            row.container_id = ci.container_id;
+            if (ci.container_path && ci.container_path_len > 0) {
+                row.full_path = utf8_to_wide(std::string_view(ci.container_path, ci.container_path_len));
+                row.display_name = leaf_name(row.full_path);
+            }
+            row.secondary_name = std::to_wstring(ci.dataset_count) + L" 个数据集";
+            row.dataset_geometry = ci.dataset_count; // store count hint for container browse
+            DWORD attrs = GetFileAttributesW(row.full_path.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(row.full_path.c_str(), GetFileExInfoStandard, &fad)) {
+                    row.modified_time = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+                }
+            }
+            snap->rows.push_back(std::move(row));
+        }
+    }
+    browse_snapshot_.store(std::shared_ptr<const BrowseSnapshot>(snap), std::memory_order_release);
+    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_BROWSE_READY, 0, 0);
+}
+
+void CoreHost::browse_datasets_internal(GeomFilter geom) {
+    if (!engine_) return;
+    auto snap = std::make_shared<BrowseSnapshot>();
+    snap->is_containers = false;
+    snap->geom_filter = geom;
+    switch (geom) {
+        case GeomFilter::Polygon:  snap->title = L"面图层 (Polygon) 浏览"; break;
+        case GeomFilter::Polyline: snap->title = L"线图层 (Polyline) 浏览"; break;
+        case GeomFilter::Point:    snap->title = L"点图层 (Point) 浏览"; break;
+        case GeomFilter::Table:    snap->title = L"属性表 (Table) 浏览"; break;
+        default:                   snap->title = L"全部矢量/表数据集浏览"; break;
+    }
+
+    uint32_t c_cnt = gs_engine_get_container_count(engine_);
+    std::vector<std::wstring> container_paths;
+    std::vector<gs_container_type> container_types;
+    container_paths.resize(c_cnt);
+    container_types.resize(c_cnt, GS_CONTAINER_SHAPEFILE);
+    for (uint32_t i = 0; i < c_cnt; ++i) {
+        gs_container_item ci{};
+        ci.struct_size = sizeof(ci);
+        if (gs_engine_get_container(engine_, i, &ci) == GS_OK && ci.container_id < c_cnt) {
+            if (ci.container_path && ci.container_path_len > 0) {
+                container_paths[ci.container_id] = utf8_to_wide(std::string_view(ci.container_path, ci.container_path_len));
+            }
+            container_types[ci.container_id] = ci.container_type;
+        }
+    }
+
+    uint32_t d_cnt = gs_engine_get_dataset_count(engine_);
+    snap->rows.reserve(std::min<uint32_t>(d_cnt, 1000u));
+    for (uint32_t i = 0; i < d_cnt && snap->rows.size() < 2000u; ++i) {
+        gs_dataset_item di{};
+        di.struct_size = sizeof(di);
+        if (gs_engine_get_dataset(engine_, i, &di) != GS_OK) continue;
+
+        gs_dataset_metadata meta{};
+        meta.struct_size = sizeof(meta);
+        gs_geometry_type g = GS_GEOM_UNKNOWN;
+        if (gs_engine_get_dataset_metadata(engine_, di.dataset_id, &meta) == GS_OK) {
+            g = meta.geometry_type;
+        }
+        bool keep = true;
+        if (geom == GeomFilter::Polygon)  keep = (g == GS_GEOM_POLYGON);
+        else if (geom == GeomFilter::Polyline) keep = (g == GS_GEOM_POLYLINE);
+        else if (geom == GeomFilter::Point)    keep = (g == GS_GEOM_POINT || g == GS_GEOM_MULTIPOINT);
+        else if (geom == GeomFilter::Table)    keep = (g == GS_GEOM_TABLE);
+        if (!keep) continue;
+
+        UiAssetRow row;
+        row.kind = GS_ASSET_GIS_DATASET;
+        row.dataset_id = di.dataset_id;
+        row.container_id = di.container_id;
+        row.dataset_geometry = static_cast<uint32_t>(g);
+        if (di.container_id < c_cnt) {
+            row.container_type = container_types[di.container_id];
+            row.full_path = container_paths[di.container_id];
+        }
+        std::wstring phys = (di.physical_name && di.physical_name_len > 0)
+            ? utf8_to_wide(std::string_view(di.physical_name, di.physical_name_len)) : L"";
+        std::wstring alias = (di.dataset_alias && di.dataset_alias_len > 0)
+            ? utf8_to_wide(std::string_view(di.dataset_alias, di.dataset_alias_len)) : L"";
+        row.display_name = alias.empty() ? phys : alias;
+        row.secondary_name = phys;
+        row.file_size = meta.file_size_bytes;
+        row.modified_time = meta.modified_time;
+        snap->rows.push_back(std::move(row));
+    }
+    browse_snapshot_.store(std::shared_ptr<const BrowseSnapshot>(snap), std::memory_order_release);
+    if (notify_hwnd_) PostMessageW(notify_hwnd_, WM_APP_BROWSE_READY, 0, 0);
 }
 
 void CoreHost::refresh_dashboard_internal(bool build_diagnostics) {
@@ -587,8 +704,12 @@ void CoreHost::execute_search_internal(const PendingSearch& req) {
         snap->total_matched = gs_asset_results_total_count(res);
         snap->strong_count = gs_asset_results_strong_count(res);
         snap->was_fuzzy = (gs_asset_results_was_fuzzy(res) == GS_TRUE);
+        if (const char* sugg = gs_asset_results_get_suggested_query(res); sugg && sugg[0] != '\0') {
+            snap->suggested_query = utf8_to_wide(sugg);
+        }
         snap->rows.reserve(count);
 
+        char ebuf[256]{};
         for (uint32_t i = 0; i < count; ++i) {
             gs_asset_item it{};
             it.struct_size = sizeof(gs_asset_item);
@@ -598,6 +719,7 @@ void CoreHost::execute_search_internal(const PendingSearch& req) {
                 row.container_type = it.container_type;
                 row.dataset_geometry = it.dataset_geometry;
                 row.file_class = it.file_class;
+                row.match_field = it.match_field;
                 row.dataset_id = it.dataset_id;
                 row.container_id = it.container_id;
                 row.file_size = it.file_size;
@@ -609,6 +731,9 @@ void CoreHost::execute_search_internal(const PendingSearch& req) {
                     row.secondary_name = utf8_to_wide(std::string_view(it.secondary_name, it.secondary_name_len));
                 if (it.full_path && it.full_path_len > 0)
                     row.full_path = utf8_to_wide(std::string_view(it.full_path, it.full_path_len));
+                if (gs_asset_results_get_explain(res, i, ebuf, sizeof(ebuf)) == GS_OK && ebuf[0] != '\0') {
+                    row.explain_text = utf8_to_wide(ebuf);
+                }
                 snap->rows.push_back(std::move(row));
             }
         }

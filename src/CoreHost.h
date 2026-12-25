@@ -21,12 +21,38 @@ inline constexpr UINT WM_APP_STATUS_READY    = WM_APP + 103;
 inline constexpr UINT WM_APP_METADATA_READY  = WM_APP + 104;
 inline constexpr UINT WM_APP_TRAY_ICON       = WM_APP + 105;
 inline constexpr UINT WM_APP_TASK_UPDATE     = WM_APP + 106;
+inline constexpr UINT WM_APP_BROWSE_READY    = WM_APP + 107;
+
+enum class SortMode : int {
+    Relevance = 0,
+    NameAsc   = 1,
+    SizeDesc  = 2,
+    TimeDesc  = 3
+};
+
+enum class AssetLens : int {
+    All          = 0,
+    Datasets     = 1,
+    Containers   = 2,
+    GisFiles     = 3,
+    Documents    = 4,
+    ScriptsOther = 5
+};
+
+enum class GeomFilter : int {
+    All      = 0,
+    Polygon  = 1,
+    Polyline = 2,
+    Point    = 3,
+    Table    = 4
+};
 
 struct UiAssetRow {
     gs_asset_kind kind{GS_ASSET_FILE};
     gs_container_type container_type{GS_CONTAINER_SHAPEFILE};
     uint32_t dataset_geometry{0};
     gs_file_class file_class{GS_FILE_CLASS_UNKNOWN};
+    uint32_t match_field{0};
     uint32_t dataset_id{UINT32_MAX};
     uint32_t container_id{UINT32_MAX};
     uint64_t file_size{0};
@@ -35,14 +61,23 @@ struct UiAssetRow {
     std::wstring display_name;
     std::wstring secondary_name;
     std::wstring full_path;
+    std::wstring explain_text;
 };
 
 struct ResultSnapshot {
     std::wstring query;
+    std::wstring suggested_query;
     uint32_t total_matched{0};
     uint32_t strong_count{0};
     bool was_fuzzy{false};
     double elapsed_ms{0.0};
+    std::vector<UiAssetRow> rows;
+};
+
+struct BrowseSnapshot {
+    bool is_containers{false};
+    GeomFilter geom_filter{GeomFilter::All};
+    std::wstring title;
     std::vector<UiAssetRow> rows;
 };
 
@@ -121,11 +156,17 @@ public:
     void request_refresh_dashboard();
     void request_refresh_diagnostics();
     void request_dataset_metadata(uint32_t dataset_id);
+    void request_browse_containers();
+    void request_browse_datasets(GeomFilter geom);
     void dismiss_toast();
 
     // Zero-lock / fast snapshot reads for Direct2D OnPaint
     std::shared_ptr<const ResultSnapshot> get_results() const noexcept {
         return results_snapshot_.load(std::memory_order_acquire);
+    }
+
+    std::shared_ptr<const BrowseSnapshot> get_browse_snapshot() const noexcept {
+        return browse_snapshot_.load(std::memory_order_acquire);
     }
 
     gs_dashboard_stats get_dashboard_stats() const noexcept {
@@ -165,12 +206,15 @@ private:
         Verify,
         Repair,
         RefreshDashboard,
-        RefreshDiagnostics
+        RefreshDiagnostics,
+        BrowseContainers,
+        BrowseDatasets
     };
 
     struct MaintTask {
         MaintOp op{MaintOp::Update};
         std::wstring path;
+        int param{0};
     };
 
     struct PendingSearch {
@@ -190,6 +234,8 @@ private:
     void refresh_dashboard_internal(bool build_diagnostics);
     void refresh_sources_internal(const std::wstring& busy_path = L"");
     void fetch_metadata_internal(uint32_t dataset_id);
+    void browse_containers_internal();
+    void browse_datasets_internal(GeomFilter geom);
     void execute_search_internal(const PendingSearch& req);
     void set_task_busy(const std::wstring& phase, const std::wstring& target);
     void set_task_done(const std::wstring& toast, bool is_error);
@@ -211,6 +257,7 @@ private:
     std::vector<SourceEntryUi> sources_;
     IndexTaskState task_state_{};
     std::atomic<std::shared_ptr<const ResultSnapshot>> results_snapshot_;
+    std::atomic<std::shared_ptr<const BrowseSnapshot>> browse_snapshot_;
 
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
