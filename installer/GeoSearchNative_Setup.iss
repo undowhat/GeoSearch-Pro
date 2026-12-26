@@ -2,7 +2,7 @@
 ; Consumes only Release GeoSearchNative.exe + sealed geosearch.dll (< 1.0 MB unpacked)
 
 #define MyAppName "Geo Search"
-#define MyAppVersion "0.8.1"
+#define MyAppVersion "0.8.2"
 #define MyAppPublisher "Geo Search Team"
 #define MyAppExeName "GeoSearchNative.exe"
 #define MyAppIcon "..\src\App.ico"

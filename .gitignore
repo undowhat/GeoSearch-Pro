@@ -1,4 +1,42 @@
-﻿/build/
+﻿# Build & distribution outputs
+/build/
+/build-*/
+/out/
 /dist/
-/*.pdb
-/*.ilk
+CMakeUserPresets.json
+
+# Compiler & linker artifacts
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.exp
+*.lib
+*.dll
+*.exe
+*.res
+*.pch
+*.log
+
+# Visual Studio & editors
+/.vs/
+/.vscode/
+/.idea/
+*.sln
+*.vcxproj*
+*.user
+*.suo
+
+# Local runtime data & configs
+*.ini
+*.gix
+*.gix.*
+*.dmp
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store

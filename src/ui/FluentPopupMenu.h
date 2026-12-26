@@ -20,8 +20,7 @@ struct PopupMenuItem {
     bool is_separator{false};
 };
 
-// Frameless Fluent 2 Direct2D popup menu (used for both result context menu and system tray menu).
-// Zero legacy unthemed Win32 menus!
+// Frameless Fluent 2 Direct2D popup menu with keyboard nav, dynamic sizing, and safe focus return.
 class FluentPopupMenu {
 public:
     FluentPopupMenu() = default;
@@ -33,17 +32,22 @@ public:
         const ThemeTokens& theme,
         ID2D1Factory* d2d_factory,
         IDWriteFactory* dwrite_factory,
+        const std::wstring& font_family,
         POINT screen_pt,
         std::vector<PopupMenuItem> items,
-        std::function<void(int)> on_select);
+        std::function<void(int)> on_select,
+        std::function<void()> on_close = nullptr);
 
-    void hide();
+    void hide(bool invoke_close = false);
+    bool is_open() const noexcept { return hwnd_ != nullptr; }
 
 private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam);
     void render();
     int hit_test(float y_dip) const noexcept;
+    void move_highlight(int dir) noexcept;
+    void activate_item(int idx);
 
     HWND hwnd_{nullptr};
     HWND owner_hwnd_{nullptr};
@@ -57,7 +61,9 @@ private:
 
     std::vector<PopupMenuItem> items_;
     std::function<void(int)> on_select_;
+    std::function<void()> on_close_;
     int hovered_index_{-1};
+    bool tracking_leave_{false};
     UINT dpi_{96};
     float dpi_scale_{1.0f};
     float width_dip_{212.0f};

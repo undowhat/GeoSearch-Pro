@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <geosearch/geosearch.h>
 
+#include "../app/Formatters.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -10,41 +12,25 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace gsnative {
 
-inline constexpr UINT WM_APP_RESULTS_READY   = WM_APP + 101;
-inline constexpr UINT WM_APP_DASHBOARD_READY = WM_APP + 102;
-inline constexpr UINT WM_APP_STATUS_READY    = WM_APP + 103;
-inline constexpr UINT WM_APP_METADATA_READY  = WM_APP + 104;
-inline constexpr UINT WM_APP_TRAY_ICON       = WM_APP + 105;
-inline constexpr UINT WM_APP_TASK_UPDATE     = WM_APP + 106;
-inline constexpr UINT WM_APP_BROWSE_READY    = WM_APP + 107;
+inline constexpr UINT WM_APP_RESULTS_READY      = WM_APP + 101;
+inline constexpr UINT WM_APP_DASHBOARD_READY    = WM_APP + 102;
+inline constexpr UINT WM_APP_STATUS_READY       = WM_APP + 103;
+inline constexpr UINT WM_APP_METADATA_READY     = WM_APP + 104;
+inline constexpr UINT WM_APP_TRAY_ICON          = WM_APP + 105;
+inline constexpr UINT WM_APP_TASK_UPDATE        = WM_APP + 106;
+inline constexpr UINT WM_APP_BROWSE_READY       = WM_APP + 107;
+inline constexpr UINT WM_APP_EXIT               = WM_APP + 108;
+inline constexpr UINT WM_APP_ACTIVATE_EXISTING  = WM_APP + 109;
 
-enum class SortMode : int {
-    Relevance = 0,
-    NameAsc   = 1,
-    SizeDesc  = 2,
-    TimeDesc  = 3
-};
-
-enum class AssetLens : int {
-    All          = 0,
-    Datasets     = 1,
-    Containers   = 2,
-    GisFiles     = 3,
-    Documents    = 4,
-    ScriptsOther = 5
-};
-
-enum class GeomFilter : int {
-    All      = 0,
-    Polygon  = 1,
-    Polyline = 2,
-    Point    = 3,
-    Table    = 4
+enum class SearchChannel : int {
+    Main = 0,
+    Hud  = 1
 };
 
 struct UiAssetRow {
@@ -62,9 +48,13 @@ struct UiAssetRow {
     std::wstring secondary_name;
     std::wstring full_path;
     std::wstring explain_text;
+    // Pre-formatted off the UI thread so OnPaint performs zero formatting work.
+    std::wstring size_text;
+    std::wstring time_text;
 };
 
 struct ResultSnapshot {
+    uint64_t seq{0};
     std::wstring query;
     std::wstring suggested_query;
     uint32_t total_matched{0};
@@ -77,6 +67,7 @@ struct ResultSnapshot {
 struct BrowseSnapshot {
     bool is_containers{false};
     GeomFilter geom_filter{GeomFilter::All};
+    uint32_t total_available{0};
     std::wstring title;
     std::vector<UiAssetRow> rows;
 };
@@ -124,6 +115,7 @@ struct EngineUiStatus {
     bool is_ready{false};
     bool is_building{false};
     bool is_watching{false};
+    uint32_t abi_version{0};
     uint64_t num_containers{0};
     uint64_t num_datasets{0};
     uint64_t num_files{0};
@@ -151,7 +143,13 @@ public:
     void stop();
 
     // Non-blocking UI thread APIs
-    void submit_search(std::wstring query, uint32_t kind_mask, uint32_t limit = 500, uint32_t flags = 0, HWND target_hwnd = nullptr);
+    void submit_search(
+        std::wstring query,
+        uint32_t kind_mask,
+        uint32_t limit = 500,
+        uint32_t flags = 0,
+        HWND target_hwnd = nullptr,
+        SearchChannel channel = SearchChannel::Main);
     void request_add_source(std::wstring path);
     void request_remove_source(std::wstring path);
     void request_update_index();
@@ -160,6 +158,8 @@ public:
     void request_repair_index();
     void request_refresh_dashboard();
     void request_refresh_diagnostics();
+    void request_poll_stats();
+    void request_set_watching(bool enable);
     void request_dataset_metadata(uint32_t dataset_id);
     void request_browse_containers();
     void request_browse_datasets(GeomFilter geom);
@@ -169,6 +169,10 @@ public:
     // Zero-lock / fast snapshot reads for Direct2D OnPaint
     std::shared_ptr<const ResultSnapshot> get_results() const noexcept {
         return results_snapshot_.load(std::memory_order_acquire);
+    }
+
+    std::shared_ptr<const ResultSnapshot> get_hud_results() const noexcept {
+        return hud_results_snapshot_.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<const BrowseSnapshot> get_browse_snapshot() const noexcept {
@@ -213,6 +217,8 @@ private:
         Repair,
         RefreshDashboard,
         RefreshDiagnostics,
+        PollStats,
+        SetWatching,
         BrowseContainers,
         BrowseDatasets
     };
@@ -225,6 +231,7 @@ private:
 
     struct PendingSearch {
         uint64_t seq{0};
+        SearchChannel channel{SearchChannel::Main};
         std::wstring query;
         uint32_t kind_mask{GS_ASSET_KIND_MASK_ALL};
         uint32_t limit{500};
@@ -251,13 +258,17 @@ private:
     std::wstring index_path_;
 
     gs_engine* engine_{nullptr};
-    gs_asset_search_context* search_ctx_{nullptr};
+    // Lifetime-pinned across the entire worker thread lifetime (never freed during Repair).
+    // Safe to cancel from UI thread concurrently while worker executes or sleeps.
     gs_cancel_token* cancel_token_{nullptr};
+    gs_cancel_token* hud_cancel_token_{nullptr};
     gs_cancel_token* build_cancel_token_{nullptr};
     uint64_t last_progress_notify_ms_{0};
 
-    std::atomic<uint64_t> latest_query_seq_{0};
+    std::atomic<uint64_t> latest_main_seq_{0};
+    std::atomic<uint64_t> latest_hud_seq_{0};
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> poll_queued_{false};
 
     mutable std::mutex state_mutex_;
     EngineUiStatus status_{};
@@ -266,12 +277,15 @@ private:
     std::vector<SourceEntryUi> sources_;
     IndexTaskState task_state_{};
     std::atomic<std::shared_ptr<const ResultSnapshot>> results_snapshot_;
+    std::atomic<std::shared_ptr<const ResultSnapshot>> hud_results_snapshot_;
     std::atomic<std::shared_ptr<const BrowseSnapshot>> browse_snapshot_;
 
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
-    bool has_pending_search_{false};
-    PendingSearch pending_search_{};
+    bool has_pending_main_search_{false};
+    PendingSearch pending_main_search_{};
+    bool has_pending_hud_search_{false};
+    PendingSearch pending_hud_search_{};
     std::deque<MaintTask> maint_queue_;
     bool has_pending_metadata_{false};
     uint32_t pending_metadata_id_{UINT32_MAX};

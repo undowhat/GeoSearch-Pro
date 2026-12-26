@@ -1,7 +1,9 @@
 #include "AppSettings.h"
 
 #include <geosearch/geosearch.h>
+
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 
 namespace gsnative {
@@ -17,7 +19,7 @@ int read_int(const wchar_t* file, const wchar_t* sec, const wchar_t* key, int de
 
 void write_int(const wchar_t* file, const wchar_t* sec, const wchar_t* key, int val) {
     wchar_t buf[32]{};
-    wsprintfW(buf, L"%d", val);
+    std::swprintf(buf, ARRAYSIZE(buf), L"%d", val);
     WritePrivateProfileStringW(sec, key, buf, file);
 }
 
@@ -25,6 +27,13 @@ std::wstring read_str(const wchar_t* file, const wchar_t* sec, const wchar_t* ke
     wchar_t buf[1024]{};
     GetPrivateProfileStringW(sec, key, L"", buf, ARRAYSIZE(buf), file);
     return buf;
+}
+
+std::wstring strip_quotes(std::wstring s) {
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
+        return s.substr(1, s.size() - 2);
+    }
+    return s;
 }
 
 } // namespace
@@ -41,13 +50,20 @@ std::wstring AppSettings::settings_file_path() {
 }
 
 void AppSettings::load() {
-    std::wstring path = settings_file_path();
+    load_from(settings_file_path());
+    startup_with_windows = is_autostart_enabled();
+}
+
+void AppSettings::save() const {
+    save_to(settings_file_path());
+}
+
+void AppSettings::load_from(const std::wstring& path) {
     const wchar_t* f = path.c_str();
 
     theme_mode = static_cast<ThemeMode>(std::clamp(read_int(f, L"General", L"ThemeMode", 0), 0, 2));
     close_to_tray = read_int(f, L"General", L"CloseToTray", 1) != 0;
     hotkey_mode = static_cast<HotkeyMode>(std::clamp(read_int(f, L"General", L"HotkeyMode", 0), 0, 1));
-    startup_with_windows = is_autostart_enabled();
 
     default_chip = std::clamp(read_int(f, L"Search", L"DefaultChip", 0), 0, 5);
     int lim = read_int(f, L"Search", L"ResultLimit", 500);
@@ -59,18 +75,27 @@ void AppSettings::load() {
     fuzzy_recovery = read_int(f, L"Search", L"FuzzyRecovery", 1) != 0;
     show_internal_components = read_int(f, L"Search", L"ShowInternalComponents", 0) != 0;
 
+    win_x = read_int(f, L"Window", L"X", CW_USEDEFAULT);
+    win_y = read_int(f, L"Window", L"Y", CW_USEDEFAULT);
+    win_w = std::max(0, read_int(f, L"Window", L"Width", 0));
+    win_h = std::max(0, read_int(f, L"Window", L"Height", 0));
+    win_maximized = read_int(f, L"Window", L"Maximized", 0) != 0;
+
     recent_searches.clear();
-    int count = std::clamp(read_int(f, L"History", L"Count", 0), 0, 10);
+    int count = std::clamp(read_int(f, L"History", L"Count", 0), 0, static_cast<int>(kMaxRecentSearches));
     for (int i = 0; i < count; ++i) {
         wchar_t key[32]{};
-        wsprintfW(key, L"Item%d", i);
+        std::swprintf(key, ARRAYSIZE(key), L"Item%d", i);
         std::wstring s = read_str(f, L"History", key);
         if (!s.empty()) recent_searches.push_back(std::move(s));
     }
 }
 
-void AppSettings::save() const {
-    std::wstring path = settings_file_path();
+void AppSettings::save_to(const std::wstring& path) const {
+    std::error_code ec;
+    auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+
     const wchar_t* f = path.c_str();
 
     write_int(f, L"General", L"ThemeMode", static_cast<int>(theme_mode));
@@ -85,28 +110,73 @@ void AppSettings::save() const {
     write_int(f, L"Search", L"FuzzyRecovery", fuzzy_recovery ? 1 : 0);
     write_int(f, L"Search", L"ShowInternalComponents", show_internal_components ? 1 : 0);
 
-    write_int(f, L"History", L"Count", static_cast<int>(std::min<size_t>(recent_searches.size(), 10)));
-    for (size_t i = 0; i < std::min<size_t>(recent_searches.size(), 10); ++i) {
+    if (win_w > 0 && win_h > 0) {
+        write_int(f, L"Window", L"X", win_x);
+        write_int(f, L"Window", L"Y", win_y);
+        write_int(f, L"Window", L"Width", win_w);
+        write_int(f, L"Window", L"Height", win_h);
+        write_int(f, L"Window", L"Maximized", win_maximized ? 1 : 0);
+    }
+
+    const size_t count = std::min(recent_searches.size(), kMaxRecentSearches);
+    write_int(f, L"History", L"Count", static_cast<int>(count));
+    for (size_t i = 0; i < count; ++i) {
         wchar_t key[32]{};
-        wsprintfW(key, L"Item%zu", i);
+        std::swprintf(key, ARRAYSIZE(key), L"Item%u", static_cast<unsigned>(i));
         WritePrivateProfileStringW(L"History", key, recent_searches[i].c_str(), f);
     }
+    // Clear trailing stale keys so deleted/cleared history never lingers on disk.
+    for (size_t i = count; i < kMaxRecentSearches; ++i) {
+        wchar_t key[32]{};
+        std::swprintf(key, ARRAYSIZE(key), L"Item%u", static_cast<unsigned>(i));
+        WritePrivateProfileStringW(L"History", key, nullptr, f);
+    }
+    // Clean up legacy buggy key produced by older wsprintfW("%zu") versions.
+    WritePrivateProfileStringW(L"History", L"Itemzu", nullptr, f);
 }
 
 void AppSettings::add_recent_search(const std::wstring& query) {
-    if (query.size() < 2) return;
+    size_t start = 0;
+    size_t end = query.size();
+    auto is_ws = [](wchar_t c) noexcept {
+        return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\u3000';
+    };
+    while (start < end && is_ws(query[start])) ++start;
+    while (end > start && is_ws(query[end - 1])) --end;
+    if (end - start < 2) return;
+
+    std::wstring trimmed = query.substr(start, end - start);
     recent_searches.erase(
         std::remove_if(recent_searches.begin(), recent_searches.end(),
-            [&](const std::wstring& s) { return _wcsicmp(s.c_str(), query.c_str()) == 0; }),
+            [&](const std::wstring& s) { return _wcsicmp(s.c_str(), trimmed.c_str()) == 0; }),
         recent_searches.end());
-    recent_searches.insert(recent_searches.begin(), query);
-    if (recent_searches.size() > 10) recent_searches.resize(10);
+    recent_searches.insert(recent_searches.begin(), std::move(trimmed));
+    if (recent_searches.size() > kMaxRecentSearches) {
+        recent_searches.resize(kMaxRecentSearches);
+    }
+}
+
+bool AppSettings::remove_recent_search(size_t index) {
+    if (index >= recent_searches.size()) return false;
+    recent_searches.erase(recent_searches.begin() + static_cast<ptrdiff_t>(index));
+    return true;
+}
+
+void AppSettings::clear_recent_searches() {
+    recent_searches.clear();
 }
 
 bool AppSettings::is_autostart_enabled() {
     wchar_t buf[MAX_PATH * 2]{};
     DWORD sz = sizeof(buf);
-    return RegGetValueW(HKEY_CURRENT_USER, kRunKeyPath, kRunValueName, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKeyPath, kRunValueName, RRF_RT_REG_SZ, nullptr, buf, &sz) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t exe_path[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring reg_exe = strip_quotes(buf);
+    return _wcsicmp(reg_exe.c_str(), exe_path) == 0;
 }
 
 bool AppSettings::set_autostart_enabled(bool enabled) {
